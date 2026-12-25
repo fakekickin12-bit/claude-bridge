@@ -17,9 +17,10 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
     QVBoxLayout, QWidget, QStyle, QStyleOptionComboBox)
 
 from core import (APP_DIR, DATA_DIR, PRESETS, BridgeError, CodexTranslator, SSH, Translator, history_record, load_config,
-                  atomic_json, delivery_fingerprint, effective_reasoning_effort, make_profile, protect_key,
+                  delivery_fingerprint, effective_reasoning_effort, make_profile, protect_key,
                   reasoning_options, save_config, send_fingerprint, unprotect_key, validate_text)
-from media import build_bundle, check_cancel, compose_prompt, kind, upload_bundle
+from media import build_bundle, check_cancel, compose_prompt, discard_bundle, kind, upload_bundle
+from drafts import DraftStore, history_references, new_draft_id
 from device_auth import pairing_url
 from reply_translations import IncrementalReply, ReplyCache, translation_key, translation_revision
 
@@ -773,6 +774,11 @@ class Window(QMainWindow):
         self.busy = False
         self.jobs = []
         self.draft_source = None
+        self.drafts = DraftStore(DATA_DIR, references=lambda: history_references(DATA_DIR))
+        self.draft_id = new_draft_id()
+        self.draft_actions = []
+        self.draft_empty_action = None
+        self.draft_menu_signature = None
         self.last_fingerprint = None
         self.pending_deliveries = {}
         self.resolved_deliveries = set()
@@ -846,6 +852,11 @@ class Window(QMainWindow):
         self.desktop_web_action = self.utilities_menu.addAction("Ubuntu 远程桌面…")
         self.desktop_web_action.setToolTip("在独立网页查看和触控 Ubuntu 当前桌面；浏览器需先登记设备。")
         self.desktop_web_action.triggered.connect(self.open_desktop_web)
+        self.draft_menu = self.menuBar().addMenu("草稿")
+        self.new_draft_action = self.draft_menu.addAction("新建草稿")
+        self.new_draft_action.setToolTip("保留当前草稿，开始一份空白草稿。本机最多保留最近 10 份草稿。")
+        self.new_draft_action.triggered.connect(self.new_draft)
+        self.draft_menu.addSeparator()
         self.history_menu = self.menuBar().addMenu("发送记录")
         self.history_action = self.history_menu.addAction("查看发送记录…")
         self.history_action.triggered.connect(self.show_history_dialog)
@@ -1129,42 +1140,127 @@ class Window(QMainWindow):
             self.draft_timer.start(500)
         self.refresh_draft_state()
 
+    def draft_snapshot(self):
+        return {"source": self.source.toPlainText(), "english": self.english.toPlainText(),
+                "draft_source": self.draft_source, "attachments": list(self.attachments)}
+
     def save_draft(self):
+        """Keep the current draft among the latest ten; older ones leave recovery storage."""
         try:
-            atomic_json(DATA_DIR / "draft.json", {"source": self.source.toPlainText(), "english": self.english.toPlainText(),
-                "draft_source": self.draft_source, "attachments": self.attachments})
+            self.drafts.save(self.draft_id, self.draft_snapshot())
         except OSError:
             self.statusBar().showMessage("本机草稿保存失败，请检查数据目录。")
+        self.populate_draft_menu()
 
     def restore_draft(self):
         try:
-            path = DATA_DIR / "draft.json"
-            if not path.exists():
-                return
-            draft = json.loads(path.read_text(encoding="utf-8"))
-            self.source.setPlainText(draft.get("source", ""))
-            self.english.setPlainText(draft.get("english", ""))
-            self.draft_source = draft.get("draft_source")
-            self.attachments = [p for p in draft.get("attachments", []) if isinstance(p, str)]
-            self.refresh_attachment_list()
-            if self.english.toPlainText().strip() and self.draft_source != self.source.toPlainText():
-                self.source_changed()
-            else:
-                self.note.setText("已恢复上次草稿。可继续编辑，或直接发送已有英文稿。" if self.english.toPlainText().strip() else
-                                  "已恢复上次中文草稿。可先翻译检查英文稿，或一键翻译并发送。")
-        except (OSError, ValueError, TypeError):
+            drafts = self.drafts.open()
+        except OSError:
+            self.statusBar().showMessage("本机草稿无法读取，请检查数据目录。")
+            return
+        if self.drafts.legacy_error:
             self.statusBar().showMessage("本机草稿无法恢复，原文件已保留。")
+        if drafts:
+            self.show_draft(drafts[0])
+        self.populate_draft_menu()
 
-    def clear_submitted_draft(self):
+    def show_draft(self, record):
+        self.draft_id = record["id"]
+        self.source.setPlainText(record["source"])
+        self.english.setPlainText(record["english"])
+        self.draft_source = record["draft_source"]
+        self.attachments = list(record["attachments"])
+        self.refresh_attachment_list()
+        if self.english.toPlainText().strip() and self.draft_source != self.source.toPlainText():
+            self.source_changed()
+        else:
+            self.note.setText("已恢复上次草稿。可继续编辑，或直接发送已有英文稿。" if self.english.toPlainText().strip() else
+                              "已恢复上次中文草稿。可先翻译检查英文稿，或一键翻译并发送。")
+
+    def keep_current_draft(self):
+        """Flush pending edits so the current draft stays recoverable before the editor changes."""
+        self.draft_timer.stop()
+        self.save_draft()
+
+    def reset_editor(self):
         with QSignalBlocker(self.source), QSignalBlocker(self.english):
             self.source.clear()
             self.english.clear()
         self.draft_source = None
         self.attachments = []
+        self.draft_id = new_draft_id()
         self.refresh_attachment_list()
         self.draft_timer.stop()
-        self.save_draft()
+        self.populate_draft_menu()
         self.source.setFocus()
+
+    def new_draft(self):
+        if self.busy:
+            return
+        self.keep_current_draft()
+        self.reset_editor()
+        self.statusBar().showMessage("已开始新草稿，之前的草稿可在「草稿」菜单恢复。")
+
+    def open_draft(self, draft_id):
+        if self.busy or draft_id == self.draft_id:
+            return
+        self.keep_current_draft()
+        record = self.drafts.get(draft_id)
+        if record is None:
+            self.populate_draft_menu()
+            self.statusBar().showMessage("这份草稿已不在最近 10 份之内。")
+            return
+        self.show_draft(record)
+        self.populate_draft_menu()
+        self.source.setFocus()
+
+    def draft_caption(self, record):
+        try:
+            when = datetime.fromisoformat(record["saved_at"]).astimezone().strftime("%m-%d %H:%M")
+        except ValueError:
+            when = ""
+        snippet = (record["source"] or record["english"]).strip().replace("\n", " ")[:24] or "（仅附件）"
+        if record["attachments"]:
+            snippet += f"  [附件 {len(record['attachments'])}]"
+        return f"{when}  {snippet}" + ("（当前）" if record["id"] == self.draft_id else "")
+
+    def populate_draft_menu(self):
+        drafts = self.drafts.drafts()
+        signature = (self.draft_id, [(record["id"], record["order"]) for record in drafts])
+        if signature == self.draft_menu_signature:
+            return
+        self.draft_menu_signature = signature
+        for action in self.draft_actions:
+            self.draft_menu.removeAction(action)
+            action.deleteLater()
+        if self.draft_empty_action is not None:
+            self.draft_menu.removeAction(self.draft_empty_action)
+            self.draft_empty_action.deleteLater()
+            self.draft_empty_action = None
+        self.draft_actions = []
+        for record in drafts:
+            action = self.draft_menu.addAction(menu_text(self.draft_caption(record)))
+            action.setData(record["id"])
+            action.triggered.connect(lambda checked=False, draft_id=record["id"]: self.open_draft(draft_id))
+            self.draft_actions.append(action)
+        if not drafts:
+            self.draft_empty_action = self.draft_menu.addAction("暂无已保存草稿")
+            self.draft_empty_action.setEnabled(False)
+        self.update_menu_state()
+
+    def clear_submitted_draft(self):
+        # A submitted message is a send record now, not a draft to recover.
+        self.drafts.discard(self.draft_id)
+        self.reset_editor()
+
+    def forget_submitted_drafts(self, record):
+        """A set-aside copy of a message that was confirmed submitted must not invite a second send."""
+        paths = record.get("delivery", {}).get("local_paths", [])
+        for draft in self.drafts.drafts():
+            if (draft["id"] != self.draft_id and draft["source"] == record["source"]
+                    and draft["english"] == record["english"] and draft["attachments"] == paths):
+                self.drafts.discard(draft["id"])
+        self.populate_draft_menu()
 
     def show_transfer_progress(self, message):
         self.upload_status.setText(message[:110])
@@ -1291,7 +1387,8 @@ class Window(QMainWindow):
 
     def update_menu_state(self):
         actions = [*self.settings_actions.values(), *self.connection_actions.values(),
-                   self.manage_connections_action, *self.ubuntu_actions.values(), *self.history_actions]
+                   self.manage_connections_action, *self.ubuntu_actions.values(), *self.history_actions,
+                   self.new_draft_action, *self.draft_actions]
         if self.history_action is not None:
             actions.append(self.history_action)
         for action in actions:
@@ -1505,9 +1602,17 @@ class Window(QMainWindow):
         self.cancel_transfer.clear()
         self.transfer_stage = "upload" if paths else "idle"
         receipts = []
+        bundles = []
         delivery_started = False
         delivery = {}
         draft_fingerprint = None
+        def deliver():
+            try:
+                return work()
+            finally:
+                # Generated previews are only needed for this upload; Ubuntu keeps its own verified copies.
+                for bundle in bundles:
+                    discard_bundle(bundle)
         def work():
             nonlocal delivery_started, draft_fingerprint
             bundle = None
@@ -1522,6 +1627,7 @@ class Window(QMainWindow):
                 raise BridgeError("Claude 正在运行，可追加文字指令；附件请在 Ubuntu 添加，或等任务空闲后发送。")
             if paths:
                 bundle = build_bundle(paths, previews, self.cancel_transfer, self.transfer_progress.emit)
+                bundles.append(bundle)
                 receipts.extend({"name": f["name"], "local_path": f["path"], "kind": f["kind"], "size": f["size"], "sha256": f["sha256"]} for f in bundle["originals"])
             fingerprint = send_fingerprint(english, target, receipts)
             draft_fingerprint = fingerprint
@@ -1576,7 +1682,7 @@ class Window(QMainWindow):
             self.upload_status.setText(error + ("；本机发送记录写入失败。" if not written else ""))
             self.load_history()
         self.note.setText("正在发送当前草稿，等待 Ubuntu 确认。")
-        self.job("正在准备附件…" if paths else "正在发送…", work, done, failed)
+        self.job("正在准备附件…" if paths else "正在发送…", deliver, done, failed)
         self.cancel_upload_button.setEnabled(bool(paths))
         self.cancel_upload_button.setVisible(bool(paths))
 
@@ -1614,6 +1720,8 @@ class Window(QMainWindow):
         else:
             self.pending_deliveries[rid] = record
         written = self.write_delivery_history(record, state if confirmed else "unconfirmed", error)
+        if state == "submitted":
+            self.forget_submitted_drafts(record)
         unchanged = self.delivery_draft_matches(record)
         has_draft = bool(self.source.toPlainText().strip() or self.english.toPlainText().strip() or self.attachments)
         if not self.busy and not unchanged and has_draft:
@@ -2051,6 +2159,9 @@ class Window(QMainWindow):
     def restore_history(self, r):
         if self.busy:
             return False
+        # The unsent draft stays in the recent list instead of being overwritten.
+        self.keep_current_draft()
+        self.draft_id = new_draft_id()
         self.source.setPlainText(r["source"])
         self.english.setPlainText(r["english"])
         self.draft_source = r["source"]

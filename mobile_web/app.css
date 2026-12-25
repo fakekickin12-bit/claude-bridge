@@ -86,6 +86,9 @@ select { width: 100%; height: 44px; background: var(--white); color: var(--ink);
 .request-recovery button { font-size: 12px; }
 .workspace { padding: 24px 26px; display: grid; grid-template-columns: minmax(0, 1fr) 250px; gap: 28px; }
 .compose-panel { grid-column: 1; min-width: 0; }
+.draft-bar { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px 10px; margin-bottom: 12px; }
+.draft-bar select { height: 38px; font-size: 13px; }
+.draft-bar .text-button { font-size: 13px; white-space: nowrap; }
 .editor-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 18px; }
 .editor-field { min-width: 0; }
 .editor-heading { display: flex; align-items: center; justify-content: space-between; min-height: 44px; gap: 8px; }
@@ -190,6 +193,9 @@ input[type=checkbox] { accent-color: var(--blue); width: 17px; height: 17px; mar
   .workspace[data-active-tab=compose] .reply-panel, .workspace[data-active-tab=compose] .history-panel,
   .workspace[data-active-tab=reply] .compose-panel, .workspace[data-active-tab=reply] .history-panel,
   .workspace[data-active-tab=history] .compose-panel, .workspace[data-active-tab=history] .reply-panel { display: none; }
+  .draft-bar { grid-template-columns: minmax(0, 1fr) auto; }
+  .draft-bar label { grid-column: 1 / -1; }
+  .draft-bar select { height: 44px; font-size: 16px; }
   .editor-grid { grid-template-columns: minmax(0, 1fr); gap: 15px; }
   .editor-heading label { font-size: 14px; }
   textarea { min-height: 160px; height: 22svh; max-height: 60svh; padding: 12px; font-size: 16px; }

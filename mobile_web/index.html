@@ -88,6 +88,11 @@
 
     <main class="workspace" data-active-tab="compose">
       <section id="compose-panel" class="compose-panel" aria-label="指令编辑">
+        <div class="draft-bar">
+          <label for="draft-select" class="field-label">最近草稿</label>
+          <select id="draft-select" title="此浏览器最多保留最近 10 份草稿，更早的草稿和它们的附件副本会被清理"><option value="">当前草稿</option></select>
+          <button id="new-draft-button" type="button" class="text-button" title="保留当前草稿，开始一份空白草稿">新建草稿</button>
+        </div>
         <div class="editor-grid">
           <div class="editor-field">
             <div class="editor-heading"><label for="source">你的中文指令</label><button id="attach-button" type="button" class="icon-button" aria-label="载入附件" title="载入附件"><svg><use href="#paperclip"/></svg></button></div>

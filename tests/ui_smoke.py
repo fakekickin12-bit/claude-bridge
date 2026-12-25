@@ -129,8 +129,7 @@ assert not window.source.toPlainText() and not window.english.toPlainText()
 assert not window.attachments and window.draft_source is None
 import json
 from app import DATA_DIR
-saved = json.loads((DATA_DIR / "draft.json").read_text(encoding="utf-8"))
-assert saved["source"] == saved["english"] == "" and saved["attachments"] == []
+assert not (DATA_DIR / "draft.json").exists() and window.drafts.get(window.draft_id) is None
 record = window.history[0]
 assert record["source"] == "查看附件" and record["english"] == "Inspect the attached files."
 assert record["state"] == "submitted" and record["attachments"]

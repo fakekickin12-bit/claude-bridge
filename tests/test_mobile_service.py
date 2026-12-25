@@ -1485,3 +1485,134 @@ def test_device_cli_only_prints_local_note_path_or_safe_device_metadata(backend,
     if token in revoked_output or code in revoked_output:
         raise AssertionError("The revocation CLI exposed an authentication credential")
     assert backend.client.get("/api/state").status_code == 401
+
+
+def staged_upload(backend, headers, name="synthetic.png", content=None):
+    if content is None:
+        import io
+        from PIL import Image
+        buffer = io.BytesIO()
+        Image.new("RGB", (32, 32), "#2466ae").save(buffer, "PNG")
+        content = buffer.getvalue()
+    uploaded = backend.client.post("/api/uploads", headers=headers, files={"file": (name, content, "image/png")})
+    assert uploaded.status_code == 200
+    return uploaded.json()["id"]
+
+
+def test_released_uploads_are_deleted_but_a_waiting_job_keeps_its_files(backend):
+    headers = login(backend)
+    discarded, waiting, shared = (staged_upload(backend, headers, f"synthetic-{index}.png") for index in range(3))
+    folder = backend.directory / "mobile" / "uploads"
+    assert all((folder / identifier).is_dir() for identifier in (discarded, waiting, shared))
+    # A queued send still needs its attachment; its draft may already be gone in the browser.
+    backend.service.enqueue(request("send", english="Inspect attachment", expected_context=CONTEXT,
+                                    attachment_ids=[waiting]))
+    released = backend.client.post("/api/uploads/release", headers=headers,
+                                   json={"ids": [discarded, waiting, "0" * 32, discarded]})
+    assert released.status_code == 200
+    assert released.json() == {"released": [discarded, "0" * 32], "kept": [waiting]}
+    assert not (folder / discarded).exists(), "The discarded draft's copy is gone"
+    assert (folder / waiting).is_dir() and (folder / shared).is_dir(), "Copies still in use stay available"
+    assert backend.service.attachment_paths([waiting, shared])
+    with pytest.raises(core.BridgeError, match="附件已不可用"):
+        backend.service.attachment_paths([discarded])
+    assert backend.remote.count("send") == 0 and backend.translator.translations == []
+
+    # The route needs the device session, the page origin and its CSRF token.
+    assert backend.client.post("/api/uploads/release", headers={"Origin": ORIGIN}, json={"ids": [shared]}).status_code == 403
+    assert backend.client.post("/api/uploads/release", headers=headers, json={"ids": []}).status_code == 422
+    assert backend.client.post("/api/uploads/release", headers=headers, json={"ids": ["../outside"]}).json() == {
+        "released": [], "kept": []}
+    assert (folder / shared).is_dir()
+
+
+def test_generated_previews_are_removed_after_each_send_and_at_startup(backend, monkeypatch):
+    headers = login(backend)
+    backend.remote.mode = "Code"
+    backend.remote.native_attachments = True
+    backend.service.target = {"mode": "Code", "capabilities": {"native_attachments": True}}
+    upload = staged_upload(backend, headers)
+    previews = backend.directory / "mobile" / "attachments"
+    seen = []
+
+    def upload_bundle(client, bundle):
+        seen.append([entry["role"] for entry in bundle["files"]])
+        assert (previews / bundle["batch_id"]).is_dir(), "Previews exist while the upload runs"
+        return [{"name": "synthetic.png", "kind": "image", "remote_path": "/synthetic/synthetic.png"}]
+
+    monkeypatch.setattr(mobile, "upload_bundle", upload_bundle)
+    result = run(backend, request("send", english="Inspect attachment", expected_context=CONTEXT,
+                                  attachment_ids=[upload], auto_enter=False))
+    assert result["state"] == "pasted" and seen == [["original", "preview"]]
+    assert not any(previews.iterdir()), "Generated previews do not outlive the send"
+    assert (backend.directory / "mobile" / "uploads" / upload).is_dir(), "The staged attachment stays for its draft"
+
+    # A failed send cleans up as well, and a restart sweeps what a crash left behind.
+    backend.remote.send_error = core.BridgeError("Synthetic SSH timeout")
+    failed = run(backend, request("send", english="Inspect attachment", expected_context=CONTEXT,
+                                  attachment_ids=[upload], auto_enter=False))
+    assert failed["state"] == "unknown" and not any(previews.iterdir())
+    leftover = previews / ("9" * 32) / "item"
+    leftover.mkdir(parents=True)
+    (leftover / "image-preview.jpg").write_bytes(b"synthetic preview")
+    mobile.MobileBridge(backend.directory, ssh_factory=backend.remote.client, translator_factory=backend.translator.factory)
+    assert not any(previews.iterdir())
+    assert backend.remote.count("send") == 2, "Cleanup never repeats a delivery"
+
+
+def test_cached_live_reply_segments_replay_in_one_job_without_new_model_calls(backend):
+    sentences = [f"Synthetic progress sentence number {index} is complete and ready.\n\n" for index in range(40)]
+    text = "".join(sentences)
+    # First pass, as during generation: one paid segment per request.
+    jobs = 0
+    while True:
+        result = run(backend, live_reply(backend, text, generating=False))["result"]
+        jobs += 1
+        if result["complete"]:
+            break
+    paid = len(backend.translator.reply_translations)
+    assert jobs == paid > 3
+    translated = result["translated_text"]
+
+    # After a restart the reply is still growing, so the whole-reply cache key
+    # does not match; every finished segment must come back from its own cache.
+    restarted = mobile.MobileBridge(backend.directory, ssh_factory=backend.remote.client,
+                                   translator_factory=backend.translator.factory)
+    grown = text + "A new unfinished tail"
+    restarted.target = {"context": CONTEXT, "ready": True, "mode": "Code"}
+    restarted.accept_capture({"context": CONTEXT, "text": grown, "generating": True, "mode": "Code"}, CONTEXT)
+    payload = live_reply(backend, text, generating=False).model_dump()
+    replayed = restarted.translate_reply(payload)
+    # A captured reply has no trailing line break, so the finished pass ended without one.
+    assert replayed["translated_source"] == text and replayed["translated_text"] == translated + "\n\n"
+    assert replayed["text"] == translated + "\n\nA new unfinished tail"
+    assert not replayed["complete"] and not replayed["next_ready"]
+    assert len(backend.translator.reply_translations) == paid, "Replay is free: no segment is translated twice"
+    assert backend.remote.count("send") == 0
+
+
+def test_reply_job_post_answers_itself_when_the_worker_finishes_quickly(backend, monkeypatch):
+    headers = login(backend)
+    payload = live_reply(backend, "A complete synthetic sentence for the waiting request.\n\n", generating=False)
+    # Without a running worker the request must not wait at all.
+    started = time.monotonic()
+    queued = backend.client.post("/api/jobs", headers=headers, json=payload.model_dump())
+    assert queued.status_code == 200 and queued.json()["state"] == "queued"
+    assert time.monotonic() - started < 1
+    assert backend.service.run_next_job()
+
+    # With a live worker, the POST itself returns the finished translation.
+    monkeypatch.setattr(backend.service, "capture", lambda: None)
+    monkeypatch.setattr(backend.service, "worker_alive", lambda: True)
+    second = live_reply(backend, "Another complete synthetic sentence for the worker.\n\n", generating=False)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def work():
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not backend.service.run_next_job():
+                time.sleep(.01)
+        future = pool.submit(work)
+        answered = backend.client.post("/api/jobs", headers=headers, json=second.model_dump())
+        future.result()
+    assert answered.status_code == 200 and answered.json()["state"] == "translated"
+    assert answered.json()["result"]["complete"]
+    assert backend.remote.count("send") == 0

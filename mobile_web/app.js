@@ -3,6 +3,8 @@
 (() => {
   const CLIENT_VERSION = '__BRIDGE_BUILD__';
   const storageKey = "claude-bridge.mobile.v1";
+  const draftsKey = "claude-bridge.mobile.drafts.v1";
+  const draftLimit = 10;
   const updateAttemptsKey = "claude-bridge.auto-update-targets.v1";
   const terminalStates = new Set(["translated", "pasted", "submitted", "failed", "unknown"]);
   const stateLabels = {
@@ -33,6 +35,7 @@
     enterSession: byId("enter-session-button"),
     desktopOpen: byId("desktop-open-button"),
     source: byId("source"), english: byId("english"), draftState: byId("draft-state"), copyEnglish: byId("english-copy-button"),
+    draftSelect: byId("draft-select"), newDraft: byId("new-draft-button"),
     attach: byId("attach-button"), fileInput: byId("file-input"), attachments: byId("attachment-list"),
     attachmentHint: byId("attachment-hint"), autoEnter: byId("auto-enter"),
     translate: byId("translate-button"), send: byId("send-button"), translateSend: byId("translate-send-button"),
@@ -56,6 +59,15 @@
   let selectedProfile = "";
   let boundSource = null;
   let draftRevision = 0;
+  let draftId = "";
+  let parkedDrafts = [];
+  let draftOrder = 0;
+  let draftListDirty = false;
+  let pendingRelease = [];
+  let releaseRequest = null;
+  let releaseRetryAt = 0;
+  let releaseUnsupported = false;
+  const trackedUploads = new Set();
   let attachmentItems = [];
   let uploadCount = 0;
   let pendingJob = null;
@@ -145,9 +157,184 @@
     if (lastUncertain && !receiptJobs.has(lastUncertain.id)) receiptJobs.set(lastUncertain.id, lastUncertain);
     ui.autoEnter.checked = stored.autoEnter !== false;
     replyTranslated = stored.replyTranslated === true;
+    restoreDraftList(stored);
     renderAttachments();
     renderDraftState();
     if (lastUncertain) renderJob({id: lastUncertain.id, action: lastUncertain.action, state: "unknown", error: "请先查看 Ubuntu，再确认是否需要继续发送。"});
+  }
+
+  function validDraftId(value) {
+    return typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
+  }
+
+  // The draft being edited lives in the main record, exactly as before. Other
+  // recent drafts are parked in their own record; together they never exceed
+  // the limit, also right after loading data written by an older page.
+  function restoreDraftList(stored) {
+    draftId = validDraftId(stored.draftId) ? stored.draftId : makeId();
+    let saved = {};
+    try {
+      saved = JSON.parse(localStorage.getItem(draftsKey) || "{}") || {};
+    } catch (_) {
+      saved = {};
+    }
+    const seen = new Set([draftId]);
+    parkedDrafts = (Array.isArray(saved.drafts) ? saved.drafts : []).filter(draft =>
+      draft && typeof draft === "object" && validDraftId(draft.id) && Number.isSafeInteger(draft.order) &&
+      typeof draft.source === "string" && typeof draft.english === "string" && Array.isArray(draft.attachments)
+    ).map(draft => ({...draft, attachments: draft.attachments.filter(item =>
+      item && typeof item.id === "string" && typeof item.name === "string")}))
+      .sort((left, right) => right.order - left.order)
+      .filter(draft => !seen.has(draft.id) && seen.add(draft.id));
+    draftOrder = parkedDrafts.reduce((highest, draft) => Math.max(highest, draft.order), 0);
+    pendingRelease = (Array.isArray(saved.release) ? saved.release : []).filter(validDraftId);
+    for (const draft of parkedDrafts) for (const item of draft.attachments) trackedUploads.add(item.id);
+    if (enforceDraftLimit() || collectUnusedUploads()) {
+      draftListDirty = true;
+      saveDraft();
+    }
+    renderDraftList();
+  }
+
+  function currentDraftEmpty() {
+    return !ui.source.value.trim() && !ui.english.value.trim() && !attachmentItems.length;
+  }
+
+  function enforceDraftLimit() {
+    // Once it has content, the draft being edited is the most recent one.
+    const evicted = parkedDrafts.splice(Math.max(0, draftLimit - (currentDraftEmpty() ? 0 : 1)));
+    for (const draft of evicted) forgetRecovery(draft);
+    return evicted.length > 0;
+  }
+
+  function forgetRecovery(draft) {
+    // A discarded draft keeps only the request number needed to read its receipt.
+    const ids = JSON.stringify(draft.attachments.map(item => item.id));
+    for (const job of [...receiptJobs.values(), lastUncertain]) {
+      const snapshot = job?.snapshot;
+      if (snapshot && snapshot.source === draft.source && snapshot.english === draft.english &&
+          JSON.stringify(snapshot.attachment_ids || []) === ids) {
+        delete job.snapshot;
+        delete job.payload;
+      }
+    }
+  }
+
+  function collectUnusedUploads() {
+    // Attachment copies on Windows that no retained draft or pending request uses.
+    const used = new Set(attachmentItems.map(item => item.id));
+    for (const id of used) trackedUploads.add(id);
+    for (const draft of parkedDrafts) for (const item of draft.attachments) used.add(item.id);
+    for (const id of pendingJob?.payload?.attachment_ids || []) used.add(id);
+    let added = false;
+    for (const id of trackedUploads) {
+      if (used.has(id)) continue;
+      trackedUploads.delete(id);
+      if (validDraftId(id) && !pendingRelease.includes(id)) {
+        pendingRelease.push(id);
+        added = true;
+      }
+    }
+    if (added) {
+      pendingRelease = pendingRelease.slice(-500);
+      releaseRetryAt = 0;
+    }
+    return added;
+  }
+
+  function saveDraftList() {
+    localStorage.setItem(draftsKey, JSON.stringify({drafts: parkedDrafts, release: pendingRelease}));
+    draftListDirty = false;
+  }
+
+  async function flushReleases() {
+    if (!pendingRelease.length || releaseRequest || releaseUnsupported || !authenticated || !connected ||
+        Date.now() < releaseRetryAt) return;
+    const ids = pendingRelease.slice(0, 200);
+    releaseRequest = (async () => {
+      try {
+        const result = await api("/api/uploads/release", {method: "POST", body: {ids}});
+        const released = new Set(Array.isArray(result.released) ? result.released : []);
+        pendingRelease = pendingRelease.filter(id => !released.has(id));
+        try {
+          saveDraftList();
+        } catch (_) {
+          draftListDirty = true;
+        }
+      } catch (error) {
+        // Best effort. A backend without this route keeps the files until it is updated.
+        if (error.status === 404 || error.status === 405) releaseUnsupported = true;
+      } finally {
+        releaseRequest = null;
+        if (pendingRelease.length) releaseRetryAt = Date.now() + 30000;
+      }
+    })();
+    return releaseRequest;
+  }
+
+  function parkCurrentDraft() {
+    if (currentDraftEmpty()) return;
+    draftOrder += 1;
+    parkedDrafts.unshift({id: draftId, order: draftOrder, savedAt: Date.now(), source: ui.source.value,
+      english: ui.english.value, boundSource, attachments: attachmentItems.map(item => ({...item}))});
+    draftListDirty = true;
+  }
+
+  function showDraft(draft) {
+    draftId = draft?.id || makeId();
+    ui.source.value = draft?.source || "";
+    ui.english.value = draft?.english || "";
+    boundSource = typeof draft?.boundSource === "string" ? draft.boundSource : null;
+    attachmentItems = draft ? draft.attachments.map(item => ({...item})) : [];
+    draftRevision += 1;
+    if (!pendingJob && !posting && composeResultShown) {
+      ui.jobStatus.hidden = true;
+      composeResultShown = false;
+    }
+    renderAttachments();
+    saveDraft();
+    renderDraftList();
+    renderControls();
+  }
+
+  function draftSwitchBlocked() {
+    return Boolean(pendingJob || posting || uploadCount);
+  }
+
+  function newDraft() {
+    if (draftSwitchBlocked()) return;
+    if (currentDraftEmpty()) {
+      showNotice("当前已是空白草稿。");
+      return;
+    }
+    parkCurrentDraft();
+    showDraft(null);
+    showNotice("已开始新草稿，之前的草稿可在“最近草稿”中恢复。");
+  }
+
+  function openDraft(id) {
+    const index = draftSwitchBlocked() ? -1 : parkedDrafts.findIndex(draft => draft.id === id);
+    if (index < 0) {
+      renderDraftList();
+      return;
+    }
+    const [draft] = parkedDrafts.splice(index, 1);
+    parkCurrentDraft();
+    draftListDirty = true;
+    showDraft(draft);
+    showNotice("已恢复草稿，可继续编辑。");
+  }
+
+  function renderDraftList() {
+    if (!ui.draftSelect) return;
+    ui.draftSelect.replaceChildren(
+      makeChoice("", parkedDrafts.length ? `当前草稿（另有 ${parkedDrafts.length} 份可恢复）` : "当前草稿"),
+      ...parkedDrafts.map(draft => {
+        const text = (draft.source || draft.english).trim().replace(/\s+/g, " ").slice(0, 24) || "（仅附件）";
+        const files = draft.attachments.length ? ` [附件 ${draft.attachments.length}]` : "";
+        return makeChoice(draft.id, `${formatTime(draft.savedAt)} · ${text}${files}`);
+      }));
+    ui.draftSelect.value = "";
   }
 
   function validPending(job) {
@@ -175,11 +362,18 @@
 
   function saveDraft() {
     try {
+      const listChanged = enforceDraftLimit() | collectUnusedUploads() | draftListDirty;
       localStorage.setItem(storageKey, JSON.stringify({
-        source: ui.source.value, english: ui.english.value, boundSource, revision: draftRevision,
+        source: ui.source.value, english: ui.english.value, boundSource, revision: draftRevision, draftId,
         profile: selectedProfile, attachments: attachmentItems, autoEnter: ui.autoEnter.checked,
         replyTranslated, pendingJob, pendingReplyJob, lastUncertain, receiptJobs: [...receiptJobs.values()], replyNavigation
       }));
+      if (listChanged) {
+        draftListDirty = true;
+        saveDraftList();
+        renderDraftList();
+      }
+      flushReleases();
       ui.saved.textContent = "草稿已保存在此浏览器";
       return true;
     } catch (_) {
@@ -458,6 +652,7 @@
           refreshJobs();
         }
         ensureReplyTranslation();
+        flushReleases();
         updatePage();
       } catch (error) {
         if (error.status === 401) return;
@@ -737,6 +932,8 @@
     ui.replyToggle.setAttribute("aria-pressed", String(replyTranslated));
     ui.checkedUbuntu.hidden = !lastUncertain;
     for (const button of ui.attachments.querySelectorAll("button")) button.disabled = Boolean(pendingJob || posting);
+    if (ui.draftSelect) ui.draftSelect.disabled = localBusy || !parkedDrafts.length;
+    if (ui.newDraft) ui.newDraft.disabled = localBusy;
     renderRecovery();
     renderAvailableUpdate();
     renderProjectControls();
@@ -987,9 +1184,17 @@
         boundSource = null;
         attachmentItems = [];
         draftRevision += 1;
+        // A submitted message is a send record now; the next text is a new draft.
+        draftId = makeId();
         renderAttachments();
       }
       if (!unchanged) {
+        // A set-aside copy of the submitted message must not invite a second send.
+        const sent = tracked?.snapshot;
+        const before = parkedDrafts.length;
+        if (sent) parkedDrafts = parkedDrafts.filter(draft => !(draft.source === sent.source && draft.english === sent.english &&
+          JSON.stringify(draft.attachments.map(item => item.id)) === JSON.stringify(sent.attachment_ids || [])));
+        if (parkedDrafts.length !== before) draftListDirty = true;
         const newerPending = pendingJob && pendingJob.id !== job.id;
         if (!newerPending) ui.jobTitle.textContent = `上一条${actionLabels[job.action] || "发送"} · 已提交`;
         showNotice(newerPending ? "上一条请求已确认提交。当前请求仍在处理中，草稿已保留。" :
@@ -1385,6 +1590,9 @@
         "这是会话切换记录。当前草稿已保留，请从项目列表选择要打开的会话。");
       return;
     }
+    // The unsent draft stays in the recent list instead of being overwritten.
+    parkCurrentDraft();
+    draftId = makeId();
     ui.source.value = job.source || "";
     ui.english.value = job.english || (job.action === "translate" ? job.result?.text : "") || "";
     boundSource = ui.english.value ? ui.source.value : null;
@@ -1423,6 +1631,8 @@
   ui.source.addEventListener("input", () => draftChanged());
   ui.english.addEventListener("input", () => draftChanged(true));
   ui.autoEnter.addEventListener("change", saveDraft);
+  ui.draftSelect?.addEventListener("change", () => openDraft(ui.draftSelect.value));
+  ui.newDraft?.addEventListener("click", newDraft);
   ui.profile.addEventListener("change", () => {
     selectedProfile = ui.profile.value;
     saveDraft();

@@ -39,12 +39,14 @@ jobs:
           python tests/desktop_question_copy_ui.py
           python tests/desktop_attachment_support_ui.py
           python tests/desktop_delivery_ui.py
+          python tests/desktop_drafts_ui.py
       - name: Mobile UI
         run: |
           node tests/mobile_reply_ui.js
           node tests/mobile_updates_ui.js
           node tests/mobile_projects_ui.js
           node tests/mobile_delivery_ui.js
+          node tests/mobile_drafts_ui.js
           node tests/mobile_desktop_ui.js
   ubuntu-helper:
     runs-on: ubuntu-latest

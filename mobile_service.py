@@ -28,13 +28,18 @@ from device_auth import (DEVICE_COOKIE, DEVICE_TTL, PAIR_CODE_TTL,
                          create_device_tables, device_database, initialize_access,
                          issue_pairing_code, list_devices, password_hash,
                          restrict_local_access, revoke_device)
-from media import build_bundle, compose_prompt, kind, upload_bundle
+from media import build_bundle, compose_prompt, discard_bundle, kind, sweep_bundles, upload_bundle
 from reply_translations import IncrementalReply, ReplyCache, translation_key, translation_revision
 
 WEB = Path(__file__).parent / "mobile_web"
 TERMINAL_STATES = {"translated", "pasted", "submitted", "failed", "unknown"}
 ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 MAX_UPLOAD = 256 * 1024 * 1024
+# A reply translation that finishes this quickly answers its own POST, so the
+# browser does not wait for its next one-second poll after every segment.
+REPLY_JOB_WAIT = 2.5
+# Segments already paid for are replayed from the cache in one request.
+REPLAY_LIMIT = 200
 RUNNING_ATTACHMENT_REASON = "Claude 正在运行，可追加文字；附件请在 Ubuntu 添加或等任务空闲后发送。"
 DESKTOP_KEYS = {"Return", "Enter", "Tab", "BackSpace", "Delete", "Escape", "Left", "Right", "Up", "Down",
                 "Home", "End", "Prior", "Next", "Page_Up", "Page_Down", "Shift_L+Tab", "Alt_L+Tab", "Super_L",
@@ -146,6 +151,11 @@ class LoginRequest(BaseModel):
     model_config = {"extra": "forbid", "str_strip_whitespace": True}
     code: str = Field(min_length=1, max_length=200)
     label: str = Field(default="浏览器设备", min_length=1, max_length=80, pattern=r"^[^\x00-\x1f\x7f]+$")
+
+
+class UploadReleaseRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    ids: list[str] = Field(min_length=1, max_length=200)
 
 
 class DesktopViewerRequest(BaseModel):
@@ -265,6 +275,7 @@ class MobileBridge:
         self.receipt_due = {}
         self.receipt_lock = threading.Lock()
         self.receipt_event = threading.Event()
+        self.job_finished = threading.Condition()
         with self.database() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS jobs (
@@ -283,6 +294,8 @@ class MobileBridge:
             db.execute("UPDATE jobs SET state='unknown', error=?, updated_at=? WHERE state='running'",
                        ("后台曾在操作中重启，请检查 Ubuntu 和发送记录后再决定下一步。", time.time()))
             db.execute("UPDATE desktop_inputs SET state='unknown',updated_at=? WHERE state='pending'", (time.time(),))
+        # No send survives a restart, so every generated preview folder is stale.
+        sweep_bundles(self.directory, 0, time.time())
 
     @contextmanager
     def database(self):
@@ -584,6 +597,25 @@ class MobileBridge:
             db.execute("UPDATE jobs SET state=?,phase=?,result=?,error=?,updated_at=? WHERE id=?",
                        (state, phase, json.dumps(merged, ensure_ascii=False) if merged else None,
                         error, time.time(), job_id))
+        if state in TERMINAL_STATES:
+            with self.job_finished:
+                self.job_finished.notify_all()
+
+    def worker_alive(self):
+        return bool(self.threads and self.threads[0].is_alive() and not self.worker_error)
+
+    def await_job(self, job_id, seconds=REPLY_JOB_WAIT):
+        """Return the job, waiting briefly for a running worker to finish it."""
+        deadline = time.monotonic() + seconds
+        with self.job_finished:
+            while self.worker_alive() and not self.stop_event.is_set():
+                with self.database() as db:
+                    row = db.execute("SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+                remaining = deadline - time.monotonic()
+                if row is None or row["state"] in TERMINAL_STATES or remaining <= 0:
+                    break
+                self.job_finished.wait(min(remaining, .25))
+        return self.job(job_id)
 
     def request_receipt(self, job_id):
         with self.lock:
@@ -693,7 +725,7 @@ class MobileBridge:
                 "target": target, "reply": reply,
                 "connection_revision": hashlib.sha256(json.dumps(config.get("ssh", {}), ensure_ascii=False, sort_keys=True).encode()).hexdigest(),
                 "capabilities": {"incremental_reply_translation": True},
-                "worker": {"online": bool(self.threads and self.threads[0].is_alive() and not self.worker_error),
+                "worker": {"online": self.worker_alive(),
                            "busy": active is not None},
                 "active_job": self.job(active) if active else None}
 
@@ -950,6 +982,21 @@ class MobileBridge:
                 if whole_cached:
                     stream.seed_cached(whole_cached)
             chunk = stream.next_chunk()
+            # Catch up on segments that are already in the cache here, instead
+            # of one queued job and one browser poll for each of them.
+            replayed, replayed_failures = None, []
+            while chunk is not None and len(replayed_failures) < REPLAY_LIMIT:
+                cached = self.reply_cache.get(translation_key(chunk["source"], profile, profile_id,
+                                                              chunk["code_blocks"]), chunk["source"])
+                if not cached or not stream.accept(chunk, cached):
+                    break
+                replayed = cached
+                replayed_failures.append((hashlib.sha256(json.dumps(["live-reply-attempt-v1", scope,
+                    chunk["prefix"]], ensure_ascii=False).encode()).hexdigest(),))
+                chunk = stream.next_chunk()
+        if replayed_failures:
+            with self.database() as db:
+                db.executemany("DELETE FROM reply_attempts WHERE key=?", replayed_failures)
         if chunk is not None:
             key = translation_key(chunk["source"], profile, profile_id, chunk["code_blocks"])
             # A growing unfinished suffix must not automatically retry a failed
@@ -1011,7 +1058,8 @@ class MobileBridge:
                     and self.reply.get("text") == stream.source and self.code_blocks == stream.code_blocks):
                 whole_snapshot = (translation_key(stream.source, profile, profile_id, stream.code_blocks),
                                   stream.source, {"text": stream.render(),
-                                  "model": result.get("model", "") if chunk is not None else profile.get("model", "")})
+                                  "model": result.get("model", "") if chunk is not None else
+                                  replayed.get("model", "") if replayed is not None else profile.get("model", "")})
         if whole_snapshot:
             self.reply_cache.put(*whole_snapshot)
         return response
@@ -1025,6 +1073,37 @@ class MobileBridge:
                     raise core.BridgeError("附件已不可用，请重新选择。")
                 paths.append(row[0])
         return paths
+
+    def release_uploads(self, identifiers):
+        """Delete Bridge's copies of attachments that no retained browser draft uses.
+
+        The browser names the uploads it dropped. A waiting or running job keeps
+        its files; finished jobs never read them again.
+        """
+        wanted = [value for value in dict.fromkeys(identifiers) if isinstance(value, str) and ID_PATTERN.fullmatch(value)]
+        released, kept = [], []
+        root = self.directory / "uploads"
+        with self.database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            active = set()
+            for row in db.execute("SELECT payload FROM jobs WHERE state IN ('queued','running')"):
+                active.update(json.loads(row[0]).get("attachment_ids", []))
+            for identifier in wanted:
+                if identifier in active:
+                    kept.append(identifier)
+                    continue
+                row = db.execute("SELECT path FROM uploads WHERE id=?", (identifier,)).fetchone()
+                folder = root / identifier
+                if row is not None and Path(row[0]).parent == folder and not folder.is_symlink():
+                    try:
+                        Path(row[0]).unlink(missing_ok=True)
+                        folder.rmdir()
+                    except OSError:
+                        kept.append(identifier)
+                        continue
+                db.execute("DELETE FROM uploads WHERE id=?", (identifier,))
+                released.append(identifier)
+        return {"released": released, "kept": kept}
 
     def run_next_job(self):
         with self.database() as db:
@@ -1042,6 +1121,7 @@ class MobileBridge:
         config = None
         english = payload["english"]
         delivery_info = None
+        bundle = None
         try:
             config = self.config()
             action = payload["action"]
@@ -1206,6 +1286,8 @@ class MobileBridge:
                 self.request_receipt(job_id)
             return True
         finally:
+            # Generated previews are per-send scratch files; Ubuntu holds the verified copies.
+            discard_bundle(bundle, self.directory)
             with self.lock:
                 self.active_job = None
                 self.active_job_action = None
@@ -1423,7 +1505,10 @@ def create_app(data_dir, public_origin, *, start_worker=True, bridge=None):
     @app.post("/api/jobs")
     def jobs(payload: JobRequest, request: Request):
         session(request, mutation=True)
-        return service.enqueue(payload)
+        job = service.enqueue(payload)
+        if payload.action == "translate_reply" and job["state"] not in TERMINAL_STATES:
+            return service.await_job(payload.id)
+        return job
 
     @app.get("/api/jobs/{job_id}")
     def job(job_id: str, request: Request):
@@ -1466,6 +1551,11 @@ def create_app(data_dir, public_origin, *, start_worker=True, bridge=None):
         finally:
             await item.close()
         return {"id": identifier, "name": path.name, "kind": file_kind, "size": size}
+
+    @app.post("/api/uploads/release")
+    def release_uploads(payload: UploadReleaseRequest, request: Request):
+        session(request, mutation=True)
+        return service.release_uploads(payload.ids)
 
     @app.get("/")
     def index():
