@@ -1616,3 +1616,67 @@ def test_reply_job_post_answers_itself_when_the_worker_finishes_quickly(backend,
     assert answered.status_code == 200 and answered.json()["state"] == "translated"
     assert answered.json()["result"]["complete"]
     assert backend.remote.count("send") == 0
+
+
+def voice_backend(backend, tmp_path, **plan):
+    """Point the saved settings at a stand-in recognizer; return its call log."""
+    from voice_fixture import fake_program
+    program, model, calls = fake_program(tmp_path / "voice-program", **plan)
+    config = core.load_config(backend.directory / "config.json")
+    config["voice"] = {"binary": program, "model": model, "language": "zh"}
+    core.atomic_json(backend.directory / "config.json", config)
+    return calls
+
+
+def synthetic_recording(seconds=1.0):
+    import voice
+    from voice_fixture import tone
+    return voice.pcm_to_wav(tone(seconds), 16000, 1, "s16")
+
+
+def test_voice_input_is_recognized_on_this_pc_and_never_touches_ubuntu_or_the_translator(backend, tmp_path):
+    headers = login(backend)
+    assert backend.client.get("/api/state").json()["capabilities"]["voice_input"] is False
+    unconfigured = backend.client.post("/api/voice", headers=headers, content=synthetic_recording())
+    assert unconfigured.status_code == 400 and "语音识别程序" in unconfigured.json()["detail"]
+
+    calls = voice_backend(backend, tmp_path, text="请检查这个合成项目。")
+    assert backend.client.get("/api/state").json()["capabilities"]["voice_input"] is True
+    spoken = backend.client.post("/api/voice", headers={**headers, "Content-Type": "audio/wav"}, content=synthetic_recording())
+    assert spoken.status_code == 200 and spoken.json() == {"text": "请检查这个合成项目。"}
+    assert spoken.headers["cache-control"] == "no-store"
+    assert len(calls()) == 1 and calls()[0]["args"][4:6] == ["-l", "zh"]
+    assert list((backend.directory / "voice-runs").iterdir()) == [], "No recording is kept"
+    assert backend.remote.calls == [] and backend.translator.translations == [] and backend.translator.reply_translations == []
+    with backend.service.database() as db:
+        assert db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0, "Speech is not stored as a job or send record"
+
+
+def test_voice_input_requires_the_paired_device_and_valid_bounded_audio(backend, tmp_path):
+    import voice
+    headers = login(backend)
+    calls = voice_backend(backend, tmp_path)
+    recording = synthetic_recording()
+    assert backend.client.post("/api/voice", headers={"Origin": ORIGIN}, content=recording).status_code == 403
+    assert backend.client.post("/api/voice", headers={**headers, "Origin": "https://other.example.test"},
+                               content=recording).status_code == 403
+    backend.client.cookies.clear()
+    assert backend.client.post("/api/voice", headers=headers, content=recording).status_code == 401
+    headers = login(backend)
+    invalid = backend.client.post("/api/voice", headers=headers, content=b"RIFF-not-a-recording")
+    assert invalid.status_code == 400 and "WAV" in invalid.json()["detail"]
+    too_long = backend.client.post("/api/voice", headers=headers, content=b"\0" * (voice.MAX_WAV_BYTES + 1))
+    assert too_long.status_code == 413 and "录音过长" in too_long.json()["detail"]
+    assert calls() == [], "Rejected requests never start the recognizer"
+
+
+def test_only_one_voice_recognition_runs_at_a_time(backend, tmp_path):
+    headers = login(backend)
+    voice_backend(backend, tmp_path)
+    assert backend.service.voice_lock.acquire(blocking=False)
+    try:
+        busy = backend.client.post("/api/voice", headers=headers, content=synthetic_recording())
+    finally:
+        backend.service.voice_lock.release()
+    assert busy.status_code == 409 and "正在识别" in busy.json()["detail"]
+    assert backend.client.post("/api/voice", headers=headers, content=synthetic_recording()).status_code == 200

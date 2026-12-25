@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from core import atomic_json
+import voice
 from media import sweep_bundles, sweep_folders
 
 DRAFT_LIMIT = 10
@@ -113,6 +114,7 @@ class DraftStore:
         # previews or text. The age limit spares work that is running right now.
         sweep_bundles(self.data_dir, SCRATCH_MAX_AGE, self.now())
         sweep_folders(self.data_dir / "codex-runs", r"translate-.+", SCRATCH_MAX_AGE, self.now())
+        voice.sweep_scratch(self.data_dir, self.now())
         return self.drafts()
 
     @staticmethod

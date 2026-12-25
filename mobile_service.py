@@ -24,6 +24,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 import core
+import voice
 from device_auth import (DEVICE_COOKIE, DEVICE_TTL, PAIR_CODE_TTL,
                          create_device_tables, device_database, initialize_access,
                          issue_pairing_code, list_devices, password_hash,
@@ -107,14 +108,18 @@ class RequestSizeLimit:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        limit = MAX_UPLOAD + 65536 if scope["path"] == "/api/uploads" else 1024 * 1024
+        limit, too_large = 1024 * 1024, "请求过大，单个附件请控制在 256 MB 内。"
+        if scope["path"] == "/api/uploads":
+            limit = MAX_UPLOAD + 65536
+        elif scope["path"] == "/api/voice":
+            limit, too_large = voice.MAX_WAV_BYTES, f"录音过长，请控制在 {voice.MAX_SECONDS // 60} 分钟以内。"
         headers = dict(scope.get("headers", []))
         try:
             length = int(headers.get(b"content-length", b"0"))
         except ValueError:
             length = 0
         if length > limit:
-            return await JSONResponse({"detail": "请求过大，单个附件请控制在 256 MB 内。"}, status_code=413)(scope, receive, send)
+            return await JSONResponse({"detail": too_large}, status_code=413)(scope, receive, send)
         received = 0
 
         async def bounded_receive():
@@ -122,7 +127,7 @@ class RequestSizeLimit:
             message = await receive()
             received += len(message.get("body", b""))
             if received > limit:
-                raise HTTPException(413, "请求过大，单个附件请控制在 256 MB 内。")
+                raise HTTPException(413, too_large)
             return message
 
         await self.app(scope, bounded_receive, send)
@@ -276,6 +281,7 @@ class MobileBridge:
         self.receipt_lock = threading.Lock()
         self.receipt_event = threading.Event()
         self.job_finished = threading.Condition()
+        self.voice_lock = threading.Lock()
         with self.database() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS jobs (
@@ -296,6 +302,7 @@ class MobileBridge:
             db.execute("UPDATE desktop_inputs SET state='unknown',updated_at=? WHERE state='pending'", (time.time(),))
         # No send survives a restart, so every generated preview folder is stale.
         sweep_bundles(self.directory, 0, time.time())
+        voice.sweep_scratch(self.data_dir, time.time())
 
     @contextmanager
     def database(self):
@@ -724,7 +731,8 @@ class MobileBridge:
         return {"csrf": csrf, "profiles": profiles, "default_profile": config["provider"],
                 "target": target, "reply": reply,
                 "connection_revision": hashlib.sha256(json.dumps(config.get("ssh", {}), ensure_ascii=False, sort_keys=True).encode()).hexdigest(),
-                "capabilities": {"incremental_reply_translation": True},
+                "capabilities": {"incremental_reply_translation": True,
+                                 "voice_input": voice.configured(config.get("voice"), self.data_dir)},
                 "worker": {"online": self.worker_alive(),
                            "busy": active is not None},
                 "active_job": self.job(active) if active else None}
@@ -1073,6 +1081,15 @@ class MobileBridge:
                     raise core.BridgeError("附件已不可用，请重新选择。")
                 paths.append(row[0])
         return paths
+
+    def transcribe_voice(self, data):
+        """Turn one recording from the phone into text on this PC; nothing is sent anywhere."""
+        if not self.voice_lock.acquire(blocking=False):
+            raise HTTPException(409, "正在识别上一段语音，请稍候再试。")
+        try:
+            return {"text": voice.transcribe(data, self.config().get("voice"), data_dir=self.data_dir)}
+        finally:
+            self.voice_lock.release()
 
     def release_uploads(self, identifiers):
         """Delete Bridge's copies of attachments that no retained browser draft uses.
@@ -1551,6 +1568,12 @@ def create_app(data_dir, public_origin, *, start_worker=True, bridge=None):
         finally:
             await item.close()
         return {"id": identifier, "name": path.name, "kind": file_kind, "size": size}
+
+    @app.post("/api/voice")
+    async def voice_input(request: Request):
+        session(request, mutation=True)
+        recording = await request.body()
+        return await asyncio.to_thread(service.transcribe_voice, recording)
 
     @app.post("/api/uploads/release")
     def release_uploads(payload: UploadReleaseRequest, request: Request):

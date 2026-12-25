@@ -95,6 +95,8 @@ select { width: 100%; height: 44px; background: var(--white); color: var(--ink);
 .editor-heading label { font-weight: 700; color: var(--heading); }
 .draft-state { color: #92611f; font-size: 12px; text-align: right; }
 .editor-heading .draft-state { margin-left: auto; }
+.editor-heading .voice-button { margin-left: auto; }
+.voice-button[aria-pressed=true] { background: #f8e9e9; color: var(--danger); }
 .copy-button { flex: none; min-width: 44px; min-height: 40px; padding: 7px 10px; font-size: 13px; }
 .copy-button:hover:enabled { background: var(--rail); }
 textarea { display: block; width: 100%; min-height: 260px; height: 30vh; max-height: 60vh; resize: vertical; border: 1px solid var(--line); border-radius: 6px; background: var(--white); padding: 14px; color: #173b5b; font-size: 16px; line-height: 1.7; }

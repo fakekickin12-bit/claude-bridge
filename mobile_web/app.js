@@ -35,7 +35,7 @@
     enterSession: byId("enter-session-button"),
     desktopOpen: byId("desktop-open-button"),
     source: byId("source"), english: byId("english"), draftState: byId("draft-state"), copyEnglish: byId("english-copy-button"),
-    draftSelect: byId("draft-select"), newDraft: byId("new-draft-button"),
+    draftSelect: byId("draft-select"), newDraft: byId("new-draft-button"), voice: byId("voice-button"),
     attach: byId("attach-button"), fileInput: byId("file-input"), attachments: byId("attachment-list"),
     attachmentHint: byId("attachment-hint"), autoEnter: byId("auto-enter"),
     translate: byId("translate-button"), send: byId("send-button"), translateSend: byId("translate-send-button"),
@@ -68,6 +68,10 @@
   let releaseRetryAt = 0;
   let releaseUnsupported = false;
   const trackedUploads = new Set();
+  const voiceRate = 16000;
+  const voiceMaxSeconds = 120;
+  let voiceCapture = null;
+  let voiceBusy = false;
   let attachmentItems = [];
   let uploadCount = 0;
   let pendingJob = null;
@@ -298,7 +302,147 @@
   }
 
   function draftSwitchBlocked() {
-    return Boolean(pendingJob || posting || uploadCount);
+    return Boolean(pendingJob || posting || uploadCount || voiceActive());
+  }
+
+  // Voice input: the browser records, the user's own Windows PC recognizes the
+  // speech offline, and the text is appended to the Chinese instruction.
+  function voiceActive() {
+    return Boolean(voiceCapture || voiceBusy);
+  }
+
+  function releaseVoiceCapture(capture) {
+    try {
+      capture.processor.onaudioprocess = null;
+      capture.input.disconnect();
+      capture.processor.disconnect();
+    } catch (_) {
+      // Already disconnected.
+    }
+    for (const track of capture.stream.getTracks()) track.stop();
+    capture.context.close?.();
+  }
+
+  function voiceWav(capture) {
+    let samples = new Float32Array(capture.length);
+    let offset = 0;
+    for (const chunk of capture.chunks) {
+      samples.set(chunk, offset);
+      offset += chunk.length;
+    }
+    if (capture.rate !== voiceRate) {
+      // Browsers that ignore the requested rate: resample by linear interpolation.
+      const ratio = capture.rate / voiceRate;
+      const resampled = new Float32Array(Math.floor(samples.length / ratio));
+      for (let index = 0; index < resampled.length; index += 1) {
+        const position = index * ratio;
+        const left = Math.floor(position);
+        const right = Math.min(left + 1, samples.length - 1);
+        resampled[index] = samples[left] + (samples[right] - samples[left]) * (position - left);
+      }
+      samples = resampled;
+    }
+    if (samples.length > voiceRate * voiceMaxSeconds) samples = samples.subarray(0, voiceRate * voiceMaxSeconds);
+    const view = new DataView(new ArrayBuffer(44 + samples.length * 2));
+    const text = (position, value) => { for (let index = 0; index < value.length; index += 1) view.setUint8(position + index, value.charCodeAt(index)); };
+    text(0, "RIFF");
+    view.setUint32(4, 36 + samples.length * 2, true);
+    text(8, "WAVEfmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, voiceRate, true);
+    view.setUint32(28, voiceRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    text(36, "data");
+    view.setUint32(40, samples.length * 2, true);
+    for (let index = 0; index < samples.length; index += 1) {
+      const value = Math.max(-1, Math.min(1, samples[index]));
+      view.setInt16(44 + index * 2, Math.round(value * 32767), true);
+    }
+    return new Blob([view.buffer], {type: "audio/wav"});
+  }
+
+  async function startVoice() {
+    if (serverState?.capabilities?.voice_input !== true) {
+      showNotice("Windows 尚未配置本机语音识别。请在桌面「设置 → 语音输入」选择识别程序和模型，再重启手机后台。", true);
+      return;
+    }
+    const Context = globalThis.AudioContext || globalThis.webkitAudioContext;
+    if (typeof globalThis.navigator?.mediaDevices?.getUserMedia !== "function" || !Context) {
+      showNotice("此浏览器不支持网页录音，可改用输入法自带的语音输入。", true);
+      return;
+    }
+    voiceBusy = true;
+    renderControls();
+    let stream = null;
+    try {
+      stream = await globalThis.navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true}});
+      let context;
+      try {
+        context = new Context({sampleRate: voiceRate});
+      } catch (_) {
+        context = new Context();
+      }
+      await context.resume?.();
+      const input = context.createMediaStreamSource(stream);
+      const processor = context.createScriptProcessor(4096, 1, 1);
+      const capture = {stream, context, input, processor, chunks: [], length: 0, rate: context.sampleRate, draftId};
+      processor.onaudioprocess = event => {
+        const data = event.inputBuffer.getChannelData(0);
+        capture.chunks.push(new Float32Array(data));
+        capture.length += data.length;
+        if (voiceCapture === capture && capture.length >= capture.rate * voiceMaxSeconds) stopVoice();
+      };
+      input.connect(processor);
+      processor.connect(context.destination);
+      voiceCapture = capture;
+      showNotice(`正在录音，再点一次麦克风结束（最长 ${voiceMaxSeconds / 60} 分钟）。`);
+    } catch (error) {
+      for (const track of stream?.getTracks() || []) track.stop();
+      showNotice(error?.name === "NotAllowedError" || error?.name === "SecurityError" ?
+        "浏览器未允许使用麦克风，请在网站权限中开启后重试。" : "无法开始录音，请检查麦克风。", true);
+    } finally {
+      voiceBusy = false;
+      renderControls();
+    }
+  }
+
+  async function stopVoice() {
+    const capture = voiceCapture;
+    if (!capture || voiceBusy) return;
+    voiceCapture = null;
+    voiceBusy = true;
+    releaseVoiceCapture(capture);
+    renderControls();
+    showNotice("正在 Windows 本机识别语音…");
+    try {
+      if (capture.length < capture.rate * 0.3) throw new ApiError("录音太短，请多说一点再结束。");
+      const result = await api("/api/voice", {method: "POST", body: voiceWav(capture), timeout: 180000});
+      const spoken = typeof result.text === "string" ? result.text.trim() : "";
+      if (!spoken) throw new ApiError("没有识别到语音内容，请靠近麦克风再试一次。");
+      if (capture.draftId !== draftId) {
+        // The message this was spoken for has been sent meanwhile; keep the words, do not mix drafts silently.
+        showNotice(`草稿已变化，语音文字未自动加入：${spoken}`, true);
+        return;
+      }
+      const existing = ui.source.value;
+      const glue = existing && !/\s$/.test(existing) && /[A-Za-z0-9]$/.test(existing) && /^[\x00-\x7f]/.test(spoken) ? " " : "";
+      ui.source.value = existing + glue + spoken;
+      draftChanged();
+      showNotice("语音文字已加入中文指令，请检查后翻译。");
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message || "语音识别未完成，请重试。", true);
+    } finally {
+      voiceBusy = false;
+      renderControls();
+    }
+  }
+
+  function toggleVoice() {
+    if (voiceCapture) stopVoice();
+    else if (!voiceBusy) startVoice();
   }
 
   function newDraft() {
@@ -430,7 +574,9 @@
     const method = options.method || "GET";
     if (method !== "GET" && csrf) headers.set("X-CSRF-Token", csrf);
     let body = options.body;
-    if (body !== undefined && !(body instanceof FormData)) {
+    if (typeof Blob !== "undefined" && body instanceof Blob) {
+      headers.set("Content-Type", body.type || "application/octet-stream");
+    } else if (body !== undefined && !(body instanceof FormData)) {
       headers.set("Content-Type", "application/json");
       body = JSON.stringify(body);
     }
@@ -932,8 +1078,14 @@
     ui.replyToggle.setAttribute("aria-pressed", String(replyTranslated));
     ui.checkedUbuntu.hidden = !lastUncertain;
     for (const button of ui.attachments.querySelectorAll("button")) button.disabled = Boolean(pendingJob || posting);
-    if (ui.draftSelect) ui.draftSelect.disabled = localBusy || !parkedDrafts.length;
-    if (ui.newDraft) ui.newDraft.disabled = localBusy;
+    if (ui.draftSelect) ui.draftSelect.disabled = localBusy || voiceActive() || !parkedDrafts.length;
+    if (ui.newDraft) ui.newDraft.disabled = localBusy || voiceActive();
+    if (ui.voice) {
+      // Shown only when this backend knows the feature; explained on tap when it is not set up yet.
+      ui.voice.hidden = serverState?.capabilities?.voice_input === undefined;
+      ui.voice.disabled = !authenticated || !connected || !online || voiceBusy || (Boolean(pendingJob || posting) && !voiceCapture);
+      ui.voice.setAttribute("aria-pressed", String(Boolean(voiceCapture)));
+    }
     renderRecovery();
     renderAvailableUpdate();
     renderProjectControls();
@@ -1633,6 +1785,7 @@
   ui.autoEnter.addEventListener("change", saveDraft);
   ui.draftSelect?.addEventListener("change", () => openDraft(ui.draftSelect.value));
   ui.newDraft?.addEventListener("click", newDraft);
+  ui.voice?.addEventListener("click", toggleVoice);
   ui.profile.addEventListener("change", () => {
     selectedProfile = ui.profile.value;
     saveDraft();
@@ -1720,6 +1873,8 @@
     }
   });
   document.addEventListener("visibilitychange", () => {
+    // A hidden page cannot keep the microphone reliably; finish with what was said.
+    if (document.hidden && voiceCapture) stopVoice();
     if (document.hidden) stopProjectPolling();
     else if (authenticated && projectsLoading && ui.projectsPanel && !ui.projectsPanel.hidden) loadProjects();
   });

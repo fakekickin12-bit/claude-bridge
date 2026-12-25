@@ -127,7 +127,7 @@ def main():
                 assert window.body_splitter.width() >= window.centralWidget().width() - 90
                 assert window.history_dialog is None and window.history_list is None
 
-                assert set(window.settings_actions) == {"api", "ssh", "devices"}
+                assert set(window.settings_actions) == {"api", "ssh", "devices", "voice"}
                 assert set(window.ubuntu_actions) == {"match", "setup", "probe", "start", "new", "projects", "settings"}
                 assert set(window.connection_actions) == {stable_id, other_id}
                 assert window.connection_group.isExclusive()

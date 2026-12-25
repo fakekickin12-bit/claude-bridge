@@ -422,7 +422,9 @@ def defaults():
     return {"schema_version": 2, "provider": "OpenAI", "profiles": {name: make_profile(name) for name in PRESETS},
             "ssh": {"host": "ubuntu", "session": "bridge-desktop", "cwd": "~/ClaudeBridgeWorkspace",
                     "transport": "desktop", "desktop_bin": "claude-desktop"}, "auto_enter": False,
-            "pane_sizes": [460, 280], "auto_translate_reply": False}
+            "pane_sizes": [460, 280], "auto_translate_reply": False,
+            # Offline voice input: paths to a local whisper.cpp program and model.
+            "voice": {"binary": "", "model": "", "language": "zh"}}
 
 
 def mobile_settings(data_dir=None):
@@ -461,6 +463,7 @@ def load_config(path=None):
         except (OSError, ValueError):
             raise BridgeError(f"配置文件无法读取，请检查：{path}") from None
     config["ssh"] = {**defaults()["ssh"], **config["ssh"], "transport": "desktop"}
+    config["voice"] = {**defaults()["voice"], **(config["voice"] if isinstance(config.get("voice"), dict) else {})}
     return config
 
 

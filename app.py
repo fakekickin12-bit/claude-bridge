@@ -21,6 +21,7 @@ from core import (APP_DIR, DATA_DIR, PRESETS, BridgeError, CodexTranslator, SSH,
                   reasoning_options, save_config, send_fingerprint, unprotect_key, validate_text)
 from media import build_bundle, check_cancel, compose_prompt, discard_bundle, kind, upload_bundle
 from drafts import DraftStore, history_references, new_draft_id
+import voice
 from device_auth import pairing_url
 from reply_translations import IncrementalReply, ReplyCache, translation_key, translation_revision
 
@@ -160,6 +161,53 @@ class PromptEdit(QPlainTextEdit):
                 self.image_added.emit(image)
                 return
         super().insertFromMimeData(source)
+
+
+class VoiceRecorder(QObject):
+    """Microphone capture through Qt. Audio stays in memory until it is transcribed on this PC."""
+    full = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from PySide6.QtMultimedia import QAudioFormat, QAudioSource, QMediaDevices
+        device = QMediaDevices.defaultAudioInput()
+        if device.isNull():
+            raise BridgeError("未找到麦克风。请连接麦克风，并在 Windows 声音设置中启用。")
+        wanted = QAudioFormat()
+        wanted.setSampleRate(voice.RATE)
+        wanted.setChannelCount(1)
+        wanted.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+        self.format = wanted if device.isFormatSupported(wanted) else device.preferredFormat()
+        kinds = {QAudioFormat.SampleFormat.UInt8: "u8", QAudioFormat.SampleFormat.Int16: "s16",
+                 QAudioFormat.SampleFormat.Int32: "s32", QAudioFormat.SampleFormat.Float: "f32"}
+        self.kind = kinds.get(self.format.sampleFormat())
+        if self.kind is None or self.format.bytesPerFrame() <= 0:
+            raise BridgeError("麦克风的录音格式暂不支持，请在系统声音设置中改用常见格式。")
+        self.audio = QAudioSource(device, self.format, self)
+        self.stream = None
+        self.data = bytearray()
+        self.limit = voice.MAX_SECONDS * self.format.sampleRate() * self.format.bytesPerFrame()
+
+    def start(self):
+        self.stream = self.audio.start()
+        if self.stream is None or self.audio.error().name != "NoError":
+            raise BridgeError("麦克风无法打开。请检查 Windows 隐私设置是否允许桌面应用使用麦克风。")
+        self.stream.readyRead.connect(self.read)
+
+    def read(self):
+        if self.stream is not None:
+            self.data += bytes(self.stream.readAll().data())
+            if len(self.data) >= self.limit:
+                self.full.emit()
+
+    def seconds(self):
+        return len(self.data) / (self.format.sampleRate() * self.format.bytesPerFrame())
+
+    def stop(self):
+        self.read()
+        self.audio.stop()
+        self.stream = None
+        return bytes(self.data[:self.limit]), self.format.sampleRate(), self.format.channelCount(), self.kind
 
 
 class Job(QRunnable):
@@ -309,7 +357,34 @@ class Settings(QDialog):
         from mobile_devices import DevicePanel
         self.devices = DevicePanel(DATA_DIR, self)
         tabs.addTab(self.devices, "手机 / iPad 配对")
-        tabs.setCurrentIndex({"api": 0, "ssh": 1, "devices": 2}.get(section, 0))
+        voice_tab = QWidget()
+        voice_form = QFormLayout(voice_tab)
+        voice_form.setSpacing(14)
+        saved_voice = self.config.get("voice", {})
+        self.voice_fields = {}
+        for key, title, caption, pattern in [
+                ("binary", "识别程序", "选择 whisper.cpp 的 whisper-cli 可执行文件", "程序 (*.exe);;所有文件 (*)"),
+                ("model", "模型文件", "选择 ggml 模型文件", "模型 (*.bin);;所有文件 (*)")]:
+            field = QLineEdit(saved_voice.get(key, ""))
+            field.setPlaceholderText("留空时自动查找数据目录下的 voice 文件夹")
+            field.setAccessibleName("语音" + title)
+            row = QHBoxLayout()
+            row.addWidget(field, 1)
+            row.addWidget(button("浏览…", lambda checked=False, f=field, c=caption, p=pattern: self.browse_voice(f, c, p)))
+            self.voice_fields[key] = field
+            voice_form.addRow(title, row)
+        self.voice_language = QComboBox()
+        self.voice_language.setAccessibleName("语音识别语言")
+        for code, title in voice.LANGUAGES.items():
+            self.voice_language.addItem(title, code)
+        self.voice_language.setCurrentIndex(max(0, self.voice_language.findData(saved_voice.get("language", "zh"))))
+        voice_form.addRow("识别语言", self.voice_language)
+        voice_form.addRow(label("语音在本机离线识别，录音和文字都不会发送到任何服务，也不占用翻译额度。", "muted", True))
+        voice_form.addRow(label("需要自行准备 whisper.cpp 的 whisper-cli 程序和一个 ggml 模型（例如 ggml-small.bin，中文建议 small 或更大）。"
+                                "也可以把两者直接放进数据目录下的 voice 文件夹，路径留空即可。模型越大越准，也越慢。", "muted", True))
+        voice_form.addRow(label("手机 / iPad 网页的语音输入使用同一套本机程序；修改后请重启手机后台。", "muted", True))
+        tabs.addTab(voice_tab, "语音输入")
+        tabs.setCurrentIndex({"api": 0, "ssh": 1, "devices": 2, "voice": 3}.get(section, 0))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存设置")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
@@ -325,6 +400,11 @@ class Settings(QDialog):
 
     def deactivate(self, _result):
         self.active_dialog = False
+
+    def browse_voice(self, field, caption, pattern):
+        path, _ = QFileDialog.getOpenFileName(self, caption, field.text().strip(), pattern)
+        if path:
+            field.setText(path)
 
     def finish_job(self, job):
         if job in self.jobs:
@@ -538,6 +618,8 @@ class Settings(QDialog):
             self.config["ssh"].update({k: f.text().strip() for k, f in self.remote_fields.items()})
             self.config["ssh"]["transport"] = "desktop"
             SSH(self.config["ssh"])
+            self.config["voice"] = {**{k: f.text().strip() for k, f in self.voice_fields.items()},
+                                    "language": self.voice_language.currentData()}
             save_config(self.config)
         except BridgeError as exc:
             QMessageBox.warning(self, "设置未保存", str(exc))
@@ -813,6 +895,11 @@ class Window(QMainWindow):
         self.reply_stream = IncrementalReply()
         self.reply_failures = {}
         self.attachments = []
+        self.voice_state = "idle"
+        self.voice_recorder = None
+        self.voice_job = None
+        self.voice_cancel = threading.Event()
+        self.voice_waiting = []
         self.cancel_transfer = threading.Event()
         self.transfer_lock = threading.Lock()
         self.transfer_stage = "idle"
@@ -821,7 +908,7 @@ class Window(QMainWindow):
         self.settings_menu = self.menuBar().addMenu("设置")
         self.settings_actions = {}
         for section, title in [("api", "API / Codex 连接"), ("ssh", "Ubuntu / SSH"),
-                               ("devices", "手机 / iPad 配对")]:
+                               ("devices", "手机 / iPad 配对"), ("voice", "语音输入")]:
             action = self.settings_menu.addAction(title)
             action.triggered.connect(lambda checked=False, section=section: self.settings(section))
             self.settings_actions[section] = action
@@ -911,6 +998,13 @@ class Window(QMainWindow):
                 self.attach_button.setFixedSize(30, 28)
                 self.attach_button.setAutoRaise(True)
                 self.attach_button.clicked.connect(self.choose_attachments)
+                self.voice_button = QToolButton()
+                self.voice_button.setText("语音")
+                self.voice_button.setToolTip("语音输入：点击开始录音，再点一次结束。在本机离线识别，文字追加到中文指令末尾。")
+                self.voice_button.setAccessibleName("语音输入")
+                self.voice_button.setAutoRaise(True)
+                self.voice_button.clicked.connect(self.toggle_voice)
+                editor_header.addWidget(self.voice_button)
                 editor_header.addWidget(self.attach_button)
                 self.controls.append(self.attach_button)
             else:
@@ -1004,6 +1098,8 @@ class Window(QMainWindow):
         self.statusBar().showMessage("Ctrl+Enter 翻译并发送    |    Ctrl+T 仅翻译")
         self.shortcut_send = QShortcut(QKeySequence("Ctrl+Return"), self, activated=lambda: self.translate(True) if not self.busy else None)
         self.shortcut_translate = QShortcut(QKeySequence("Ctrl+T"), self, activated=lambda: self.translate(False) if not self.busy else None)
+        self.voice_timer = QTimer(self)
+        self.voice_timer.timeout.connect(self.show_voice_progress)
         self.timer = QTimer(self)
         self.timer.timeout.connect(lambda: self.refresh(quiet=True) if self.auto_refresh.isChecked() and not self.busy else None)
         self.timer.start(5000)
@@ -1262,6 +1358,97 @@ class Window(QMainWindow):
                 self.drafts.discard(draft["id"])
         self.populate_draft_menu()
 
+    # Voice input ---------------------------------------------------------------
+
+    def set_voice_state(self, state, message=""):
+        self.voice_state = state
+        self.voice_button.setText({"recording": "停止", "transcribing": "取消"}.get(state, "语音"))
+        if state == "recording":
+            self.voice_timer.start(500)
+        else:
+            self.voice_timer.stop()
+        if message:
+            self.statusBar().showMessage(message)
+
+    def show_voice_progress(self):
+        if self.voice_state == "recording" and self.voice_recorder is not None:
+            seconds = int(self.voice_recorder.seconds())
+            self.statusBar().showMessage(f"正在录音 {seconds // 60}:{seconds % 60:02d} · 再点一次「停止」结束，最长 {voice.MAX_SECONDS // 60} 分钟")
+
+    def toggle_voice(self):
+        if self.closing:
+            return
+        if self.voice_state == "recording":
+            self.finish_recording()
+        elif self.voice_state == "transcribing":
+            self.voice_cancel.set()
+            self.statusBar().showMessage("正在取消语音识别…")
+        else:
+            self.start_recording()
+
+    def start_recording(self):
+        try:
+            voice.require(self.config.get("voice"))
+        except BridgeError as exc:
+            QMessageBox.information(self, "语音输入尚未配置", str(exc))
+            self.settings("voice")
+            return
+        try:
+            recorder = VoiceRecorder(self)
+            recorder.full.connect(self.finish_recording)
+            recorder.start()
+        except BridgeError as exc:
+            QMessageBox.warning(self, "无法录音", str(exc))
+            return
+        self.voice_recorder = recorder
+        self.set_voice_state("recording", "正在录音，再点一次「停止」结束。")
+
+    def finish_recording(self):
+        if self.voice_state != "recording" or self.voice_recorder is None:
+            return
+        recorder, self.voice_recorder = self.voice_recorder, None
+        raw, rate, channels, kind = recorder.stop()
+        recorder.deleteLater()
+        settings = dict(self.config.get("voice", {}))
+        self.voice_cancel.clear()
+        job = Job(lambda: voice.transcribe(voice.pcm_to_wav(raw, rate, channels, kind), settings, cancel=self.voice_cancel))
+        self.voice_job = job
+        self.set_voice_state("transcribing", "正在本机识别语音，可继续编辑…")
+
+        def done(text):
+            self.voice_job = None
+            if self.closing:
+                return
+            self.set_voice_state("idle")
+            self.insert_voice_text(text)
+
+        def failed(error):
+            self.voice_job = None
+            if self.closing:
+                return
+            self.set_voice_state("idle", "已取消语音识别。" if self.voice_cancel.is_set() else error)
+
+        job.signals.done.connect(done)
+        job.signals.failed.connect(failed)
+        QThreadPool.globalInstance().start(job)
+
+    def insert_voice_text(self, text):
+        if self.busy:
+            # Never change a draft that is being translated or sent.
+            self.voice_waiting.append(text)
+            self.statusBar().showMessage("语音已识别，将在当前操作完成后加入中文指令。")
+            return
+        existing = self.source.toPlainText()
+        cursor = self.source.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        cursor.insertText(voice.append_text(existing, text)[len(existing):])
+        self.source.setTextCursor(cursor)
+        self.statusBar().showMessage("语音文字已加入中文指令，请检查后翻译。")
+
+    def flush_voice_text(self):
+        while self.voice_waiting and not self.busy and not self.closing:
+            self.insert_voice_text(self.voice_waiting.pop(0))
+
     def show_transfer_progress(self, message):
         self.upload_status.setText(message[:110])
         self.statusBar().showMessage(message)
@@ -1384,6 +1571,8 @@ class Window(QMainWindow):
             self.transfer_stage = "idle"
             self.send_button.setEnabled(bool(self.english.toPlainText().strip())
                                         and self.draft_source == self.source.toPlainText())
+            if self.voice_waiting:
+                QTimer.singleShot(0, self.flush_voice_text)
 
     def update_menu_state(self):
         actions = [*self.settings_actions.values(), *self.connection_actions.values(),
@@ -2181,6 +2370,12 @@ class Window(QMainWindow):
                 self.project_dialog.reject()
             self.closing = True
             self.capture_pending = False
+            # An unfinished recording is discarded; a running recognition is stopped.
+            if self.voice_recorder is not None:
+                self.voice_recorder.stop()
+                self.voice_recorder = None
+            self.voice_cancel.set()
+            self.voice_timer.stop()
             self.timer.stop()
             self.delivery_timer.stop()
             self.layout_timer.stop()
