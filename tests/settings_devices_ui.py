@@ -114,7 +114,7 @@ def main():
                 first = desktop.Settings(window, "devices")
                 dialogs.append(first)
                 panel = first.devices
-                assert first.tabs.count() == 5 and first.tabs.tabText(2) == "手机 / iPad 配对"
+                assert first.tabs.count() == 6 and first.tabs.tabText(2) == "手机 / iPad 配对"
                 assert first.tabs.currentIndex() == 2 and first.tabs.widget(2) is panel
                 assert isinstance(panel, mobile_devices.DevicePanel)
                 assert first.isAncestorOf(panel) and not panel.isWindow()

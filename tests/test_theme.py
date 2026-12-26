@@ -44,7 +44,7 @@ def test_unknown_or_unsafe_saved_values_fall_back_to_the_default():
     for value in (None, "dark", {"mode": "neon"}, {"accent": "red"}, {"accent": "#12345"}, {"accent": "#12345G"},
                   {"accent": "url(x)"}, {"accent": 5}):
         assert theme.settings(value) == theme.defaults()
-    assert theme.settings({"mode": "dark", "accent": "#0e7c86"}) == {"mode": "dark", "accent": "#0E7C86"}
+    assert theme.settings({"mode": "dark", "accent": "#0e7c86"}) == {**theme.defaults(), "mode": "dark", "accent": "#0E7C86"}
     injected = theme.qss(theme.palette({"accent": "#FFF; } QWidget { background: red"}))
     assert "background: red" not in injected
 

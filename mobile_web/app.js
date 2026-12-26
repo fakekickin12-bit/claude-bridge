@@ -6,6 +6,14 @@
   const draftsKey = "claude-bridge.mobile.drafts.v1";
   const draftLimit = 10;
   const themeKey = "claude-bridge.theme.v1";
+  const themePackKey = "claude-bridge.theme-pack.v1";
+  // Where each shared icon lives in the page, for theme packs that redraw icons.
+  const iconSymbols = {mic: "mic-icon", paperclip: "paperclip", refresh: "refresh-icon"};
+  const packVariables = new Set(["--canvas", "--rail", "--ink", "--heading", "--blue", "--blue-dark", "--line", "--muted", "--reply",
+    "--white", "--inset", "--on-accent", "--accent-text", "--danger", "--success"]);
+  let themePacks = [];
+  let themesLoaded = false;
+  const originalIcons = new Map();
   const defaultAccent = "#286db7";
   const updateAttemptsKey = "claude-bridge.auto-update-targets.v1";
   const terminalStates = new Set(["translated", "pasted", "submitted", "failed", "unknown"]);
@@ -149,12 +157,84 @@
       saved = {};
     }
     return {mode: saved.mode === "dark" ? "dark" : "light",
-      accent: typeof saved.accent === "string" && /^#[0-9a-f]{6}$/i.test(saved.accent) ? saved.accent.toLowerCase() : defaultAccent};
+      accent: typeof saved.accent === "string" && /^#[0-9a-f]{6}$/i.test(saved.accent) ? saved.accent.toLowerCase() : defaultAccent,
+      pack: typeof saved.pack === "string" && /^[a-z0-9][a-z0-9-]{0,39}$/.test(saved.pack) ? saved.pack : ""};
   }
+
+  // A theme pack as the PC described it, reduced to values that are safe to put into the page's style.
+  function cleanPack(value) {
+    if (!value || typeof value !== "object" || typeof value.id !== "string" || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(value.id)) return null;
+    const variables = {};
+    for (const [name, colour] of Object.entries(value.variables && typeof value.variables === "object" ? value.variables : {})) {
+      if (packVariables.has(name) && typeof colour === "string" && /^#[0-9a-f]{6}$/i.test(colour)) variables[name] = colour;
+    }
+    const icons = {};
+    for (const [name, path] of Object.entries(value.icons && typeof value.icons === "object" ? value.icons : {})) {
+      if (/^[a-z-]{1,24}$/.test(name) && typeof path === "string" && /^[MmLlHhVvCcSsQqTtAaZz0-9eE .,+-]{1,6000}$/.test(path)) icons[name] = path;
+    }
+    const chime = (Array.isArray(value.chime) ? value.chime : []).filter(note => Array.isArray(note) && note.length === 2
+      && note.every(Number.isFinite) && note[0] >= 100 && note[0] <= 4000 && note[1] >= 0.03 && note[1] <= 0.6).slice(0, 12);
+    return {id: value.id, name: typeof value.name === "string" ? value.name.slice(0, 40) : value.id, mode: value.mode === "dark" ? "dark" : "light",
+      variables, icons, chime, background: value.background === true,
+      revision: typeof value.revision === "string" && /^[0-9a-f]{1,32}$/.test(value.revision) ? value.revision : "0"};
+  }
+
+  function savedPack(id) {
+    if (!id) return null;
+    const listed = themePacks.find(pack => pack.id === id);
+    // Once the PC has answered, its list decides; before that, the copy remembered from the last visit.
+    if (listed || themesLoaded === "listed") return listed || null;
+    try {
+      const stored = cleanPack(JSON.parse(localStorage.getItem(themePackKey) || "null"));
+      return stored && stored.id === id ? stored : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function applyPackIcons(pack) {
+    if (typeof document.getElementById !== "function") return;
+    for (const [id, path] of originalIcons) path.node.setAttribute("d", path.d);
+    originalIcons.clear();
+    for (const [name, d] of Object.entries(pack?.icons || {})) {
+      const node = document.getElementById(iconSymbols[name] || `i-${name}`)?.querySelector?.("path");
+      if (!node?.getAttribute) continue;
+      originalIcons.set(name, {node, d: node.getAttribute("d")});
+      node.setAttribute("d", d);
+    }
+  }
+
+  let activePack = null;
+  let packProperties = [];
 
   function applyTheme(theme, save = false) {
     const root = document.documentElement;
+    const pack = savedPack(theme.pack);
+    if (!pack) theme = {...theme, pack: ""};
+    activePack = pack;
     if (root?.style && root.dataset) {
+      for (const name of packProperties) root.style.removeProperty(name);
+      packProperties = [];
+      delete root.dataset.backdrop;
+      root.style.removeProperty("--backdrop");
+      applyPackIcons(pack);
+    }
+    if (pack && root?.style && root.dataset) {
+      // A theme pack from the PC: its colours, redrawn icons and background replace the basic look.
+      if (pack.mode === "dark") root.dataset.theme = "dark";
+      else delete root.dataset.theme;
+      root.dataset.accent = "custom";
+      for (const [name, colour] of Object.entries(pack.variables)) {
+        root.style.setProperty(name, colour);
+        packProperties.push(name);
+      }
+      if (pack.background) {
+        root.dataset.backdrop = "1";
+        root.style.setProperty("--backdrop", `url("/api/themes/${pack.id}/background?v=${pack.revision}")`);
+      }
+      const bar = typeof document.querySelector === "function" ? document.querySelector('meta[name="theme-color"]') : null;
+      if (bar?.setAttribute) bar.setAttribute("content", pack.variables["--canvas"] || (pack.mode === "dark" ? "#0f1722" : "#edf3f8"));
+    } else if (root?.style && root.dataset) {
       if (theme.mode === "dark") root.dataset.theme = "dark";
       else delete root.dataset.theme;
       if (theme.accent === defaultAccent) {
@@ -173,11 +253,15 @@
       const bar = typeof document.querySelector === "function" ? document.querySelector('meta[name="theme-color"]') : null;
       if (bar?.setAttribute) bar.setAttribute("content", theme.mode === "dark" ? "#0f1722" : "#edf3f8");
     }
-    if (ui.themeMode) ui.themeMode.value = theme.mode;
-    if (ui.themeAccent) ui.themeAccent.value = theme.accent;
+    if (ui.themeMode) ui.themeMode.value = pack ? `pack:${pack.id}` : theme.mode;
+    if (ui.themeAccent) {
+      ui.themeAccent.value = theme.accent;
+      ui.themeAccent.disabled = Boolean(pack);
+    }
     if (save) {
       try {
         localStorage.setItem(themeKey, JSON.stringify(theme));
+        if (pack) localStorage.setItem(themePackKey, JSON.stringify(pack));
       } catch (_) {
         // The look still applies to this visit.
       }
@@ -848,6 +932,7 @@
         renderControls();
         if (state.active_job && !terminalStates.has(state.active_job.state)) renderJob(state.active_job);
         startPolling();
+        if (state.capabilities?.theme_packs === true) loadThemes();
         if (firstLogin) {
           loadHistory();
           refreshJobs();
@@ -1487,15 +1572,51 @@
     return failed;
   }
 
+  function chimeNotes() {
+    // The theme pack's notes when it has some, otherwise two short rising notes.
+    if (!activePack?.chime?.length) return [[659.25, 0, 0.11], [987.77, 0.11, 0.2]];
+    let offset = 0;
+    return activePack.chime.map(([frequency, length]) => {
+      const note = [frequency, offset, length];
+      offset += length;
+      return note;
+    });
+  }
+
+  // The theme packs on the PC, offered in the appearance list after the first sign-in of this visit.
+  async function loadThemes() {
+    if (themesLoaded) return;
+    themesLoaded = true;
+    try {
+      const listed = await api("/api/themes");
+      themePacks = (Array.isArray(listed?.themes) ? listed.themes : []).map(cleanPack).filter(Boolean).slice(0, 60);
+      themesLoaded = "listed";
+    } catch (_) {
+      themesLoaded = false;   // Offline or an older PC program: the basic looks still work; try again next time.
+      return;
+    }
+    if (ui.themeMode?.append && typeof document.createElement === "function") {
+      for (const pack of themePacks) {
+        const option = document.createElement("option");
+        option.value = `pack:${pack.id}`;
+        option.textContent = `主题：${pack.name}`;
+        ui.themeMode.append(option);
+      }
+    }
+    const theme = readTheme();
+    // Pick up a pack that was updated on the PC, or leave one that is no longer there.
+    if (theme.pack) applyTheme(theme, true);
+  }
+
   function playChime() {
-    // Two short rising notes. Browsers only allow sound after the user has touched the page.
+    // Browsers only allow sound after the user has touched the page.
     try {
       const Context = globalThis.AudioContext || globalThis.webkitAudioContext;
       if (!Context) return;
       chimeContext = chimeContext || new Context();
       chimeContext.resume?.();
       const start = chimeContext.currentTime + 0.02;
-      for (const [frequency, offset, length] of [[659.25, 0, 0.11], [987.77, 0.11, 0.2]]) {
+      for (const [frequency, offset, length] of chimeNotes()) {
         const oscillator = chimeContext.createOscillator();
         const gain = chimeContext.createGain();
         oscillator.frequency.value = frequency;
@@ -1920,10 +2041,14 @@
   ui.autoEnter.addEventListener("change", saveDraft);
   ui.draftSelect?.addEventListener("change", () => openDraft(ui.draftSelect.value));
   ui.newDraft?.addEventListener("click", newDraft);
-  ui.themeMode?.addEventListener("change", () => applyTheme({...readTheme(), mode: ui.themeMode.value === "dark" ? "dark" : "light"}, true));
+  ui.themeMode?.addEventListener("change", () => {
+    const value = String(ui.themeMode.value);
+    applyTheme(value.startsWith("pack:") ? {...readTheme(), pack: value.slice(5)}
+      : {...readTheme(), pack: "", mode: value === "dark" ? "dark" : "light"}, true);
+  });
   ui.themeAccent?.addEventListener("input", () => applyTheme({...readTheme(), accent: ui.themeAccent.value}, true));
   ui.themeAccent?.addEventListener("change", () => applyTheme({...readTheme(), accent: ui.themeAccent.value}, true));
-  ui.themeReset?.addEventListener("click", () => applyTheme({mode: "light", accent: defaultAccent}, true));
+  ui.themeReset?.addEventListener("click", () => applyTheme({mode: "light", accent: defaultAccent, pack: ""}, true));
   ui.voice?.addEventListener("click", toggleVoice);
   ui.profile.addEventListener("change", () => {
     selectedProfile = ui.profile.value;

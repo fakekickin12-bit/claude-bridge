@@ -428,7 +428,8 @@ def defaults():
             # Optional second cockpit target: a remote Windows host reached by SSH.
             "windows": {"host": ""},
             # Appearance: "light" (white menus) or "dark", and the accent colour.
-            "theme": {"mode": "light", "accent": "#2466AE"}}
+            "theme": {"mode": "light", "accent": "#2466AE", "pack": "", "background": "theme", "background_file": "", "card_opacity": 90},
+            "sound": {"choice": "default", "volume": 100, "name": ""}}
 
 
 def mobile_settings(data_dir=None):

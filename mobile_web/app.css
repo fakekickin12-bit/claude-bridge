@@ -178,6 +178,8 @@ input[type=checkbox] { accent-color: var(--blue); width: 17px; height: 17px; mar
 :root[data-theme="dark"] .draft-state, :root[data-theme="dark"] .reply-status.warning { color: #ffd978; }
 :root[data-theme="dark"] .voice-button[aria-pressed=true] { background: #3a1f24; }
 :root[data-theme="dark"] .project-navigation, :root[data-theme="dark"] .reply-panel { border-color: var(--line); }
+:root[data-backdrop] body { background-image: var(--backdrop); background-size: cover; background-position: center; background-attachment: fixed; }
+:root[data-backdrop] .connection-strip, :root[data-backdrop] .compose-panel, :root[data-backdrop] .reply-panel, :root[data-backdrop] .history-panel { background: color-mix(in srgb, var(--white) 90%, transparent); }
 .theme-field { grid-column: 1; grid-row: 2; align-self: start; padding-top: 9px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .theme-field select { width: auto; height: 38px; font-size: 13px; }
 .theme-field input[type=color] { width: 44px; height: 38px; padding: 3px; border: 1px solid var(--line); border-radius: 6px; background: var(--white); cursor: pointer; }

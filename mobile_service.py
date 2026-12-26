@@ -24,6 +24,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 import core
+import theme
+import themepacks
 import voice
 from desktop_link import DesktopLink, TARGETS
 from device_auth import (DEVICE_COOKIE, DEVICE_TTL, PAIR_CODE_TTL,
@@ -801,6 +803,7 @@ class MobileBridge:
                 "connection_revision": hashlib.sha256(json.dumps(config.get("ssh", {}), ensure_ascii=False, sort_keys=True).encode()).hexdigest(),
                 "capabilities": {"incremental_reply_translation": True,
                                  "voice_input": voice.configured(config.get("voice"), self.data_dir),
+                                 "theme_packs": True,
                                  "windows_desktop": bool(str((config.get("windows") or {}).get("host") or "").strip())},
                 "worker": {"online": self.worker_alive(),
                            "busy": active is not None},
@@ -1498,8 +1501,8 @@ def create_app(data_dir, public_origin, *, start_worker=True, bridge=None):
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Content-Security-Policy"] = "default-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
-        if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'")
+        if request.url.path.startswith("/api/") and "Cache-Control" not in response.headers:
             response.headers["Cache-Control"] = "no-store"
         if secure:
             response.headers["Strict-Transport-Security"] = "max-age=31536000"
@@ -1586,6 +1589,29 @@ def create_app(data_dir, public_origin, *, start_worker=True, bridge=None):
     def desktop_close(payload: DesktopViewerRequest, request: Request):
         session(request, mutation=True)
         return service.desktop_close(request.state.device["id"], payload.viewer_id)
+
+    @app.get("/api/themes")
+    def themes(request: Request):
+        # Theme packs are content on this PC; the page gets colours and icon shapes, never a local path.
+        session(request)
+        packs = themepacks.discover(data_dir)[0]
+        return {"themes": [{**themepacks.public(pack), "variables": theme.web_variables(None, pack),
+                            "chime": [list(note) for note in pack["chime"] or []]}
+                           for pack in sorted(packs.values(), key=lambda item: (not item["builtin"], item["name"]))]}
+
+    @app.get("/api/themes/{pack_id}/background")
+    def theme_background(pack_id: str, request: Request):
+        session(request)
+        pack = themepacks.discover(data_dir)[0].get(pack_id) if themepacks.PACK_ID.fullmatch(pack_id) else None
+        if pack is None or pack["background"] is None:
+            raise HTTPException(404)
+        kinds = {".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                 ".webp": "image/webp", ".bmp": "image/bmp"}
+        response = FileResponse(pack["background"], media_type=kinds[pack["background"].suffix.lower()],
+                                headers={"Cache-Control": "private, max-age=3600"})
+        # A picture only: opened on its own it may not run scripts or load anything.
+        response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        return response
 
     @app.get("/api/projects")
     def projects(request: Request, refresh: bool = False):

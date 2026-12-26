@@ -14,16 +14,31 @@ MODES = {"light": "浅色（白色菜单）", "dark": "深色"}
 ACCENTS = {"海蓝": "#2466AE", "青绿": "#0E7C86", "松绿": "#2E7D4F", "葡萄紫": "#6A4FC4", "琥珀橙": "#B8621B", "玫红": "#B83A6B"}
 
 
+BACKGROUNDS = {"theme": "跟随主题", "custom": "自定义图片", "none": "不使用背景图"}
+DEFAULT_CARD_OPACITY = 90
+
+
 def defaults():
-    return {"mode": "light", "accent": DEFAULT_ACCENT}
+    return {"mode": "light", "accent": DEFAULT_ACCENT, "pack": "", "background": "theme", "background_file": "",
+            "card_opacity": DEFAULT_CARD_OPACITY}
 
 
 def settings(value):
-    """A saved theme with anything unknown replaced by the default."""
+    """A saved theme with anything unknown replaced by the default.
+
+    `pack` names a theme pack (colours, icons, background, sound); `background`
+    says where the window background comes from; `background_file` is the user's
+    own image inside Bridge's data; `card_opacity` lets a background show through.
+    """
     value = value if isinstance(value, dict) else {}
-    accent = value.get("accent")
+    accent, pack, file, opacity = value.get("accent"), value.get("pack"), value.get("background_file"), value.get("card_opacity")
     return {"mode": value.get("mode") if value.get("mode") in MODES else "light",
-            "accent": accent.upper() if isinstance(accent, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", accent) else DEFAULT_ACCENT}
+            "accent": accent.upper() if isinstance(accent, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", accent) else DEFAULT_ACCENT,
+            "pack": pack if isinstance(pack, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", pack) else "",
+            "background": value.get("background") if value.get("background") in BACKGROUNDS else "theme",
+            "background_file": file if isinstance(file, str) and re.fullmatch(r"custom-[0-9a-f]{12}\.(jpg|png)", file) else "",
+            "card_opacity": (min(100, max(40, int(opacity))) if isinstance(opacity, (int, float)) and not isinstance(opacity, bool)
+                             else DEFAULT_CARD_OPACITY)}
 
 
 def rgb(colour):
@@ -58,9 +73,15 @@ def readable(colour, background, minimum=4.5):
     return toward
 
 
-def palette(value=None):
-    """All colours of the interface for one saved theme."""
+def palette(value=None, pack=None):
+    """All colours of the interface for one saved theme.
+
+    A theme pack decides the mode and accent and may replace base colours;
+    everything derived (hover, selection, readable text) is still computed here.
+    """
     theme = settings(value)
+    if pack:
+        theme = {**theme, "mode": pack["mode"], "accent": pack["accent"]}
     accent, dark = theme["accent"], theme["mode"] == "dark"
     if dark:
         base = {"window": "#0F1722", "surface": "#18222F", "inset": "#111A25", "border": "#2B3A4D", "border_strong": "#3A4B61",
@@ -76,6 +97,12 @@ def palette(value=None):
                 "terminal_bg": "#172F48", "terminal_text": "#D6E7F8", "tab": "#DFE8F2",
                 "good_bg": "#D5F0E3", "good_text": "#17694C", "warn_bg": "#FFE9A8", "warn_text": "#7A5200",
                 "attention_bg": "#FFF2BD", "attention_text": "#956600", "shadow": "23,61,104", "shadow_strength": "1"}
+    if pack:
+        base.update(pack.get("colors", {}))
+        # Text has to stay readable on whatever surface a pack chooses.
+        for key, minimum in (("text", 7), ("heading", 4.5), ("muted", 4.5)):
+            base[key] = readable(base[key], base["surface"], minimum)
+        base["terminal_text"] = readable(base["terminal_text"], base["terminal_bg"], 7)
     surface = base["surface"]
     on_accent = "#FFFFFF" if contrast("#FFFFFF", accent) >= 3 else "#10202F"
     base.update(
@@ -89,7 +116,16 @@ def palette(value=None):
         focus=readable(accent, surface, 3),
         # The alert chip stays amber in every theme: it means "a reply is waiting".
         chip_bg="#FFD24A", chip_text="#17355A")
+    base["inset_fill"] = base["inset"]
     return base
+
+
+def see_through(colours, opacity):
+    """The same palette with the input areas let through to a background image by `opacity` percent."""
+    if opacity >= 100:
+        return colours
+    red, green, blue = rgb(colours["inset"])
+    return {**colours, "inset_fill": f"rgba({red}, {green}, {blue}, {round(255 * opacity / 100)})"}
 
 
 QSS = Template("""
@@ -105,7 +141,7 @@ QLabel#badge[tone="busy"] { background: $accent; color: $on_accent; }
 QLabel#badge[tone="good"] { background: $good_bg; color: $good_text; }
 QLabel#badge[tone="warn"] { background: $warn_bg; color: $warn_text; }
 QLabel#newReply { background: $chip_bg; color: $chip_text; padding: 3px 10px; border-radius: 10px; font-weight: 700; }
-QPlainTextEdit { background: $inset; border: 1px solid $border; border-radius: 8px;
+QPlainTextEdit { background: $inset_fill; border: 1px solid $border; border-radius: 8px;
     padding: 12px; selection-background-color: $selection; }
 QPlainTextEdit:focus { background: $surface; border: 1px solid $focus; }
 QPlainTextEdit#terminal { background: $terminal_bg; color: $terminal_text; font-family: Consolas; font-size: 14px; }
@@ -162,9 +198,9 @@ def qss(colours=None):
     return QSS.substitute(colours or palette())
 
 
-def web_variables(value=None):
+def web_variables(value=None, pack=None):
     """The same theme for the phone page, as CSS custom properties."""
-    colours = palette(value)
+    colours = palette(value, pack)
     dark = colours["mode"] == "dark"
     return {"--canvas": colours["window"], "--rail": colours["accent_soft"], "--ink": colours["text"], "--heading": colours["heading"],
             "--blue": colours["accent"], "--blue-dark": colours["accent_hover"], "--line": colours["border"], "--muted": colours["muted"],

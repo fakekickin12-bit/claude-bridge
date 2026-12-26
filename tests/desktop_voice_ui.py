@@ -100,7 +100,7 @@ def main():
 
             # The settings tab saves the local program, model and language.
             dialog = desktop.Settings(window, "voice")
-            assert dialog.tabs.count() == 5 and dialog.tabs.tabText(3) == "语音输入" and dialog.tabs.currentIndex() == 3
+            assert dialog.tabs.count() == 6 and dialog.tabs.tabText(3) == "语音输入" and dialog.tabs.currentIndex() == 3
             dialog.voice_fields["binary"].setText(program)
             dialog.voice_fields["model"].setText(model)
             assert dialog.voice_language.currentData() == "zh"

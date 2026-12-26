@@ -94,7 +94,7 @@ def main():
 
             # The settings tab offers the mode, ready-made colours and any custom colour.
             dialog = desktop.Settings(window, "appearance")
-            assert dialog.tabs.count() == 5 and dialog.tabs.tabText(4) == "外观" and dialog.tabs.currentIndex() == 4
+            assert dialog.tabs.count() == 6 and dialog.tabs.tabText(4) == "外观" and dialog.tabs.currentIndex() == 4
             assert [dialog.theme_mode.itemData(index) for index in range(dialog.theme_mode.count())] == ["light", "dark"]
             assert list(dialog.accent_buttons) == list(theme.ACCENTS.values())
             dialog.accent_buttons["#0E7C86"].click()
@@ -104,7 +104,7 @@ def main():
             assert dialog.theme_accent == "#8A2BE2" and "自定义" in dialog.accent_label.text()
             dialog.theme_mode.setCurrentIndex(1)
             dialog.save()
-            assert core.load_config()["theme"] == {"mode": "dark", "accent": "#8A2BE2"}
+            assert core.load_config()["theme"] == {**theme.defaults(), "mode": "dark", "accent": "#8A2BE2"}
             window.config = dialog.config
             window.apply_theme()
             dialog.deleteLater()

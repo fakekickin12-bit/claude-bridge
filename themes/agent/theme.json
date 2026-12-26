@@ -1,0 +1,36 @@
+{
+  "name": "智能体",
+  "description": "深色控制台风格：网格、线路和青绿色高亮。",
+  "mode": "dark",
+  "accent": "#1FB8A6",
+  "colors": {
+    "window": "#0A1117",
+    "surface": "#111B22",
+    "inset": "#0C141A",
+    "border": "#22343E",
+    "border_strong": "#2E4652",
+    "menubar": "#0E171D",
+    "menu": "#111B22",
+    "statusbar": "#0C141A",
+    "terminal_bg": "#070C10",
+    "terminal_text": "#B8F5EA",
+    "control": "#15222B",
+    "tab": "#0C141A"
+  },
+  "background": "background.svg",
+  "app_icon": "app-icon.svg",
+  "icons": {
+    "send": "M5 5l7 7-7 7M13 19h7",
+    "chat": "M8 8h8a3 3 0 0 1 3 3v5a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3v-5a3 3 0 0 1 3-3ZM12 8V4.5M12 4.5h.01M9.5 13h.01M14.5 13h.01M10 16.5h4M3 12v3M21 12v3"
+  },
+  "chime": [
+    [
+      880.0,
+      0.06
+    ],
+    [
+      1174.66,
+      0.12
+    ]
+  ]
+}

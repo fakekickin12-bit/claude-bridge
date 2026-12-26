@@ -20,6 +20,7 @@ LICENSE_URLS = {
     "GPL-3.0.txt": "https://www.gnu.org/licenses/gpl-3.0.txt",
 }
 BACKEND = ("core.py", "device_auth.py", "media.py", "mobile_service.py", "reply_translations.py", "voice.py", "desktop_link.py",
+           "theme.py", "themepacks.py", "brand.py",
            "remote.py", "desktop_remote.py", "desktop_stream.py", "requirements-mobile.txt")
 DOCS = ("README.md", "LICENSE", "SECURITY.md", "THIRD_PARTY_NOTICES.md")
 
@@ -70,6 +71,9 @@ def main():
         entries[name] = (ROOT / name).read_bytes()
     for name in BACKEND:
         entries["mobile-service/" + name] = (ROOT / name).read_bytes()
+    for file in sorted((ROOT / "themes").rglob("*")):   # theme packs shipped with the program, also for the phone page
+        if file.is_file() and not file.is_symlink():
+            entries["mobile-service/themes/" + file.relative_to(ROOT / "themes").as_posix()] = file.read_bytes()
     for file in (ROOT / "deploy_mobile").iterdir():
         if file.is_file() and file.suffix in {".py", ".md", ".json", ".bridge"}:
             entries["mobile-service/deploy_mobile/" + file.name] = file.read_bytes()

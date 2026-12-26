@@ -1,0 +1,33 @@
+{
+  "name": "圣诞",
+  "description": "雪夜、松树和礼物：红绿配色的浅色主题。",
+  "mode": "light",
+  "accent": "#B3261E",
+  "colors": {
+    "window": "#EEF3F6",
+    "heading": "#7A1B16",
+    "statusbar": "#E3ECEF",
+    "terminal_bg": "#1F3B2E",
+    "terminal_text": "#EAF5EE"
+  },
+  "background": "background.svg",
+  "app_icon": "app-icon.svg",
+  "icons": {
+    "send": "M4 11h16v9H4ZM3 7.5h18V11H3ZM12 7.5V20M12 7.5c-1.6-3.4-5.2-3-5.2-.8 0 1 2.2 .8 5.2 .8ZM12 7.5c1.6-3.4 5.2-3 5.2-.8 0 1-2.2 .8-5.2 .8Z",
+    "target": "M12 3l2.6 5.6 6 .7-4.5 4.1 1.2 6-5.3-3-5.3 3 1.2-6L3.4 9.3l6-.7Z"
+  },
+  "chime": [
+    [
+      659.25,
+      0.12
+    ],
+    [
+      659.25,
+      0.12
+    ],
+    [
+      659.25,
+      0.24
+    ]
+  ]
+}

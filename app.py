@@ -10,12 +10,12 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QEvent, QObject, QRectF, QRunnable, QSignalBlocker, QThreadPool, QTimer, Qt, Signal, QUrl
-from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QPainter, QPalette, QPen, QPixmap, QShortcut
+from PySide6.QtCore import QBuffer, QByteArray, QEvent, QObject, QRectF, QSize, QRunnable, QSignalBlocker, QThreadPool, QTimer, Qt, Signal, QUrl
+from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QFont, QIcon, QImage, QImageReader, QKeySequence, QPainter, QPalette, QPen, QPixmap, QShortcut
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
-    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSplitter, QTabWidget, QToolButton,
+    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QSplitter, QTabWidget, QToolButton,
     QVBoxLayout, QWidget, QStyle, QStyleOptionComboBox)
 
 from core import (APP_DIR, DATA_DIR, PRESETS, BridgeError, CodexTranslator, SSH, Translator, history_record, load_config,
@@ -26,6 +26,7 @@ from drafts import DraftStore, history_references, new_draft_id
 import brand
 import notify
 import theme
+import themepacks
 import voice
 from desktop_link import WindowsHost, host_name
 from device_auth import pairing_url
@@ -34,6 +35,73 @@ from reply_translations import IncrementalReply, ReplyCache, translation_key, tr
 # The colours in use. Light with white menus by default; see theme.py for dark and custom accents.
 PALETTE = theme.palette()
 STYLE = theme.qss(PALETTE)
+PACK = None          # The theme pack in use, or None for the basic theme.
+CARD_ALPHA = 255     # Cards become slightly see-through over a background image.
+BACKGROUND_IMAGES = "图片 (*.png *.jpg *.jpeg *.webp *.bmp)"
+BACKGROUND_LIMIT = 40 * 1024 * 1024
+BACKGROUND_EDGE = 2560
+
+
+def resolve_look(config):
+    """The saved appearance as what gets painted: theme pack, colours, background image and card opacity."""
+    saved = theme.settings(config.get("theme"))
+    pack = themepacks.discover()[0].get(saved["pack"]) if saved["pack"] else None
+    background = None
+    if saved["background"] == "custom" and saved["background_file"] and (DATA_DIR / "backgrounds" / saved["background_file"]).is_file():
+        background = DATA_DIR / "backgrounds" / saved["background_file"]
+    elif saved["background"] != "none" and pack:
+        background = pack["background"]
+    opacity = saved["card_opacity"] if background else 100
+    return pack, theme.see_through(theme.palette(saved, pack), opacity), background, opacity
+
+
+def import_background(source, data_dir=None):
+    """Copy the user's picture into Bridge's data as the window background and return its file name.
+
+    The picture is read with its camera rotation applied, reduced to a size a
+    window can use, and stored as a new file; the user's own file is never changed.
+    """
+    source = Path(source)
+    try:
+        if not 0 < source.stat().st_size <= BACKGROUND_LIMIT:
+            raise BridgeError("图片为空或超过 40 MB。")
+    except OSError:
+        raise BridgeError("找不到这张图片。") from None
+    reader = QImageReader(str(source))
+    reader.setAutoTransform(True)
+    reader.setDecideFormatFromContent(True)
+    size = reader.size()
+    if not size.isValid() or size.width() < 64 or size.height() < 64 or size.width() * size.height() > 120_000_000:
+        raise BridgeError("无法读取这张图片，或图片尺寸不合适。请使用 PNG、JPG、WebP 或 BMP 图片。")
+    if max(size.width(), size.height()) > BACKGROUND_EDGE:
+        reader.setScaledSize(size.scaled(BACKGROUND_EDGE, BACKGROUND_EDGE, Qt.AspectRatioMode.KeepAspectRatio))
+    image = reader.read()
+    if image.isNull():
+        raise BridgeError("无法读取这张图片。请使用 PNG、JPG、WebP 或 BMP 图片。")
+    encoded = QBuffer()
+    encoded.open(QBuffer.OpenModeFlag.WriteOnly)
+    kind_ = "png" if image.hasAlphaChannel() else "jpg"
+    if not image.save(encoded, "PNG" if kind_ == "png" else "JPG", -1 if kind_ == "png" else 90):
+        raise BridgeError("无法保存背景图片。")
+    data = bytes(encoded.data())
+    folder = Path(data_dir or DATA_DIR) / "backgrounds"
+    folder.mkdir(parents=True, exist_ok=True)
+    name = f"custom-{hashlib.sha256(data).hexdigest()[:12]}.{kind_}"
+    temporary = folder / (name + ".tmp")
+    temporary.write_bytes(data)
+    os.replace(temporary, folder / name)
+    return name
+
+
+def sweep_backgrounds(keep, data_dir=None):
+    """Remove imported backgrounds that are no longer the saved one."""
+    folder = Path(data_dir or DATA_DIR) / "backgrounds"
+    for file in folder.glob("custom-*") if folder.is_dir() else ():
+        if file.name != keep and file.is_file():
+            try:
+                file.unlink()
+            except OSError:
+                pass
 
 REPLY_READ_TIMEOUT = 60
 WINDOW_TITLE = "Claude Bridge · 中文指令直达 Ubuntu"
@@ -76,10 +144,20 @@ def menu_text(value):
 
 
 def icon(alert=False):
-    """The Bridge mark at title-bar and taskbar sizes; amber while a reply is waiting to be seen."""
+    """The window and taskbar icon: the theme pack's own, or the Bridge mark.
+
+    While a reply is waiting to be seen it is always the amber Bridge mark, in every theme.
+    """
     result = QIcon()
+    themed = None
+    if not alert and PACK and PACK.get("app_icon"):
+        try:
+            themed = QSvgRenderer(QByteArray(PACK["app_icon"].read_bytes()))
+        except OSError:
+            themed = None
+        themed = themed if themed is not None and themed.isValid() else None
     for size in (16, 20, 24, 32, 40, 48, 64, 128, 256):
-        renderer = QSvgRenderer(QByteArray(brand.icon_svg(alert, small=size <= 24).encode("utf-8")))
+        renderer = themed or QSvgRenderer(QByteArray(brand.icon_svg(alert, small=size <= 24).encode("utf-8")))
         image = QPixmap(size, size)
         image.fill(Qt.GlobalColor.transparent)
         painter = QPainter(image)
@@ -147,7 +225,10 @@ def line_icon(name, colour=None):
     """One of the shared line icons in the theme's colour, also in the grey used for disabled entries."""
     result = QIcon()
     for mode, tint in ((QIcon.Mode.Normal, colour or PALETTE["accent_text"]), (QIcon.Mode.Disabled, PALETTE["disabled_text"])):
-        renderer = QSvgRenderer(QByteArray(brand.line_icon_svg(name, tint).encode("utf-8")))
+        themed = themepacks.icon_svg(PACK, name, tint)
+        renderer = QSvgRenderer(QByteArray(themed.encode("utf-8"))) if themed else None
+        if renderer is None or not renderer.isValid():
+            renderer = QSvgRenderer(QByteArray(brand.line_icon_svg(name, tint).encode("utf-8")))
         for size in (16, 20, 24, 32, 40):
             image = QPixmap(size, size)
             image.fill(Qt.GlobalColor.transparent)
@@ -181,9 +262,58 @@ class Card(QFrame):
             painter.setBrush(QColor(red, green, blue, min(255, int(alpha * float(PALETTE["shadow_strength"])))))
             painter.drawRoundedRect(area.adjusted(-spread, -spread + 2, spread, spread + 2), 12 + spread, 12 + spread)
         painter.setPen(QPen(QColor(PALETTE["border"]), 1))
-        painter.setBrush(QColor(PALETTE["surface"]))
+        surface = QColor(PALETTE["surface"])
+        surface.setAlpha(CARD_ALPHA)
+        painter.setBrush(surface)
         painter.drawRoundedRect(area, 12, 12)
         painter.end()
+
+
+class Backdrop(QWidget):
+    """The bottom layer of the window: the theme's or the user's own picture, scaled to cover it."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.path, self.vector, self.picture, self.fitted = None, None, QImage(), QPixmap()
+
+    def set_image(self, path):
+        self.path, self.vector, self.picture, self.fitted = path, None, QImage(), QPixmap()
+        if path is not None and path.suffix.lower() == ".svg":
+            renderer = QSvgRenderer(str(path))
+            self.vector = renderer if renderer.isValid() and not renderer.defaultSize().isEmpty() else None
+        elif path is not None:
+            reader = QImageReader(str(path))
+            reader.setAutoTransform(True)
+            size = reader.size()
+            if size.isValid() and max(size.width(), size.height()) > BACKGROUND_EDGE:
+                reader.setScaledSize(size.scaled(BACKGROUND_EDGE, BACKGROUND_EDGE, Qt.AspectRatioMode.KeepAspectRatio))
+            self.picture = reader.read()
+        self.update()
+
+    def has_image(self):
+        return self.vector is not None or not self.picture.isNull()
+
+    def paintEvent(self, event):
+        if not self.has_image() or self.width() < 1 or self.height() < 1:
+            return
+        ratio = self.devicePixelRatioF()
+        wanted = QSize(round(self.width() * ratio), round(self.height() * ratio))
+        if self.fitted.size() != wanted:
+            # Scale once per window size, not on every repaint.
+            source = self.vector.defaultSize() if self.vector is not None else self.picture.size()
+            cover = source.scaled(wanted, Qt.AspectRatioMode.KeepAspectRatioByExpanding)
+            self.fitted = QPixmap(wanted)
+            self.fitted.fill(QColor(PALETTE["window"]))
+            painter = QPainter(self.fitted)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            target = QRectF((wanted.width() - cover.width()) / 2, (wanted.height() - cover.height()) / 2, cover.width(), cover.height())
+            if self.vector is not None:
+                self.vector.render(painter, target)
+            else:
+                painter.drawImage(target, self.picture)
+            painter.end()
+            self.fitted.setDevicePixelRatio(ratio)
+        QPainter(self).drawPixmap(0, 0, self.fitted)
 
 
 class Signals(QObject):
@@ -446,6 +576,17 @@ class Settings(QDialog):
         for mode, title in theme.MODES.items():
             self.theme_mode.addItem(title, mode)
         self.theme_mode.setCurrentIndex(max(0, self.theme_mode.findData(saved_theme["mode"])))
+        self.packs, pack_problems = themepacks.discover()
+        self.theme_pack = QComboBox()
+        self.theme_pack.setAccessibleName("主题包")
+        self.fill_packs(saved_theme["pack"])
+        pack_row = QHBoxLayout()
+        pack_row.addWidget(self.theme_pack, 1)
+        pack_row.addWidget(button("导入主题包…", self.import_pack))
+        pack_row.addWidget(button("打开主题文件夹", self.open_pack_folder))
+        look_form.addRow("主题包", pack_row)
+        self.pack_note = label("；".join(pack_problems[:3]), "muted", True)
+        look_form.addRow("", self.pack_note)
         look_form.addRow("界面模式", self.theme_mode)
         self.theme_accent = saved_theme["accent"]
         swatches = QHBoxLayout()
@@ -465,13 +606,80 @@ class Settings(QDialog):
         look_form.addRow("主题色", swatches)
         self.accent_label = label("", "muted")
         look_form.addRow("", self.accent_label)
-        look_form.addRow("", button("恢复默认外观", lambda: (self.theme_mode.setCurrentIndex(0), self.choose_accent(theme.DEFAULT_ACCENT))))
-        look_form.addRow(label("默认是浅色界面，菜单为白色。深色模式会同时调暗菜单、卡片和输入区；主题色用于按钮、选中项、图标和状态标记。"
+        self.background_choice = QComboBox()
+        self.background_choice.setAccessibleName("背景图片")
+        for value, title in theme.BACKGROUNDS.items():
+            self.background_choice.addItem(title, value)
+        self.background_choice.setCurrentIndex(max(0, self.background_choice.findData(saved_theme["background"])))
+        self.background_file = saved_theme["background_file"]
+        background_row = QHBoxLayout()
+        background_row.addWidget(self.background_choice, 1)
+        background_row.addWidget(button("选择图片…", self.pick_background))
+        look_form.addRow("背景图片", background_row)
+        self.background_note = label("", "muted", True)
+        look_form.addRow("", self.background_note)
+        self.card_opacity = QSlider(Qt.Orientation.Horizontal)
+        self.card_opacity.setAccessibleName("卡片不透明度")
+        self.card_opacity.setRange(40, 100)
+        self.card_opacity.setValue(saved_theme["card_opacity"])
+        self.card_opacity_label = label("", "muted")
+        self.card_opacity.valueChanged.connect(lambda value: self.card_opacity_label.setText(f"{value}%"))
+        self.card_opacity_label.setText(f"{self.card_opacity.value()}%")
+        opacity_row = QHBoxLayout()
+        opacity_row.addWidget(self.card_opacity, 1)
+        opacity_row.addWidget(self.card_opacity_label)
+        look_form.addRow("卡片不透明度", opacity_row)
+        look_form.addRow("", button("恢复默认外观", self.reset_look))
+        look_form.addRow(label("默认是浅色界面，菜单为白色。主题包会一起更换配色、图标、背景、窗口图标和提示音；"
+                               "把新的主题包放进主题文件夹或用「导入主题包」即可使用，不需要更新程序。"
+                               "背景图片可以用主题自带的，也可以选自己的图片；调低卡片不透明度会让背景透出来。"
                                "任务栏的黄色新回复图标不随主题变化。保存设置后立即生效。", "muted", True))
         look_form.addRow(label("手机 / iPad 网页在各自的浏览器里单独选择外观。", "muted", True))
         tabs.addTab(look, "外观")
         self.choose_accent(self.theme_accent)
-        tabs.setCurrentIndex({"api": 0, "ssh": 1, "devices": 2, "voice": 3, "appearance": 4}.get(section, 0))
+        self.theme_pack.currentIndexChanged.connect(lambda _index: self.refresh_look())
+        self.background_choice.currentIndexChanged.connect(lambda _index: self.refresh_look())
+        self.refresh_look()
+
+        sound_tab = QWidget()
+        sound_form = QFormLayout(sound_tab)
+        sound_form.setSpacing(14)
+        saved_sound = notify.settings(self.config.get("sound"))
+        self.sound_enabled = QCheckBox("读到新回复、或 Claude 等待你选择时播放提示音")
+        self.sound_enabled.setChecked(bool(self.config.get("reply_sound", True)))
+        sound_form.addRow("新消息提示音", self.sound_enabled)
+        self.sound_choice = QComboBox()
+        self.sound_choice.setAccessibleName("提示音来源")
+        for value, title in notify.CHOICES.items():
+            self.sound_choice.addItem(title, value)
+        self.sound_choice.setCurrentIndex(max(0, self.sound_choice.findData(saved_sound["choice"])))
+        self.sound_name = saved_sound["name"]
+        self.sound_pending = None
+        sound_row = QHBoxLayout()
+        sound_row.addWidget(self.sound_choice, 1)
+        sound_row.addWidget(button("导入声音文件…", self.import_sound))
+        sound_form.addRow("声音", sound_row)
+        self.sound_note = label("", "muted", True)
+        sound_form.addRow("", self.sound_note)
+        self.sound_volume = QSlider(Qt.Orientation.Horizontal)
+        self.sound_volume.setAccessibleName("提示音音量")
+        self.sound_volume.setRange(10, 100)
+        self.sound_volume.setValue(saved_sound["volume"])
+        self.sound_volume_label = label(f"{saved_sound['volume']}%", "muted")
+        self.sound_volume.valueChanged.connect(lambda value: self.sound_volume_label.setText(f"{value}%"))
+        volume_row = QHBoxLayout()
+        volume_row.addWidget(self.sound_volume, 1)
+        volume_row.addWidget(self.sound_volume_label)
+        sound_form.addRow("音量", volume_row)
+        sound_form.addRow("", button("试听", self.preview_sound))
+        sound_form.addRow(label("默认提示音是程序自带的两声短音。「跟随主题」使用当前主题包的提示音。"
+                                "自定义声音可导入 WAV 文件；电脑上有 ffmpeg 时也可以导入 MP3、M4A、OGG、FLAC。"
+                                f"超过 {notify.MAX_SECONDS} 秒的部分会被截去，原文件不会被改动。"
+                                "回复区的「提示音」勾选框是同一个开关。", "muted", True))
+        tabs.addTab(sound_tab, "提示音")
+        self.sound_choice.currentIndexChanged.connect(lambda _index: self.refresh_sound_note())
+        self.refresh_sound_note()
+        tabs.setCurrentIndex({"api": 0, "ssh": 1, "devices": 2, "voice": 3, "appearance": 4, "sound": 5}.get(section, 0))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存设置")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
@@ -492,6 +700,116 @@ class Settings(QDialog):
         self.theme_accent = theme.settings({"accent": colour})["accent"]
         named = {value: title for title, value in theme.ACCENTS.items()}
         self.accent_label.setText(f"当前主题色：{named.get(self.theme_accent, '自定义')} {self.theme_accent}")
+
+    def fill_packs(self, selected):
+        blocker = QSignalBlocker(self.theme_pack)
+        self.theme_pack.clear()
+        self.theme_pack.addItem("基础主题（自选模式和主题色）", "")
+        for identifier, pack in sorted(self.packs.items(), key=lambda item: (not item[1]["builtin"], item[1]["name"])):
+            self.theme_pack.addItem(pack["name"] + ("" if pack["builtin"] else "（已导入）"), identifier)
+            self.theme_pack.setItemData(self.theme_pack.count() - 1, pack["description"], Qt.ItemDataRole.ToolTipRole)
+        self.theme_pack.setCurrentIndex(max(0, self.theme_pack.findData(selected)))
+        del blocker
+
+    def selected_pack(self):
+        return self.packs.get(self.theme_pack.currentData())
+
+    def refresh_look(self):
+        """A theme pack brings its own mode and colour; say what each background choice will show."""
+        pack = self.selected_pack()
+        self.theme_mode.setEnabled(pack is None)
+        for swatch in self.accent_buttons.values():
+            swatch.setEnabled(pack is None)
+        if pack is not None:
+            self.accent_label.setText(f"由主题包「{pack['name']}」决定模式和主题色。")
+        else:
+            self.choose_accent(self.theme_accent)
+        choice = self.background_choice.currentData()
+        custom = self.background_file and (DATA_DIR / "backgrounds" / self.background_file).is_file()
+        self.background_note.setText(
+            ("已选择自己的图片。" if custom else "还没有选择图片，请点「选择图片…」。") if choice == "custom" else
+            "不显示背景图片。" if choice == "none" else
+            f"使用主题包「{pack['name']}」自带的背景。" if pack is not None and pack["background"] else
+            "当前主题没有背景图片。可以改用「自定义图片」。")
+
+    def import_pack(self):
+        path, _ = QFileDialog.getOpenFileName(self, "导入主题包", "", "主题包 (*.zip)")
+        if not path:
+            return
+        try:
+            identifier = themepacks.import_zip(path)
+        except BridgeError as exc:
+            QMessageBox.warning(self, "主题包未导入", str(exc))
+            return
+        self.packs, problems = themepacks.discover()
+        self.fill_packs(identifier)
+        self.pack_note.setText(f"已导入主题包「{self.packs[identifier]['name']}」。保存设置后生效。")
+        self.refresh_look()
+
+    def open_pack_folder(self):
+        folder = themepacks.user_folder()
+        folder.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def pick_background(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择背景图片", "", BACKGROUND_IMAGES)
+        if not path:
+            return
+        try:
+            self.background_file = import_background(path)
+        except BridgeError as exc:
+            QMessageBox.warning(self, "背景图片未更换", str(exc))
+            return
+        self.background_choice.setCurrentIndex(self.background_choice.findData("custom"))
+        self.refresh_look()
+
+    def reset_look(self):
+        self.theme_pack.setCurrentIndex(0)
+        self.theme_mode.setCurrentIndex(0)
+        self.background_choice.setCurrentIndex(self.background_choice.findData("theme"))
+        self.card_opacity.setValue(theme.DEFAULT_CARD_OPACITY)
+        self.choose_accent(theme.DEFAULT_ACCENT)
+        self.refresh_look()
+
+    def custom_sound(self):
+        """The imported sound this dialog would save: one just imported, or the one already in use."""
+        return self.sound_pending if self.sound_pending is not None else notify.custom_file()
+
+    def refresh_sound_note(self):
+        choice = self.sound_choice.currentData()
+        pack = self.selected_pack()
+        self.sound_note.setText(
+            (f"自定义声音：{self.sound_name or '已导入'}" if self.custom_sound().is_file() else "还没有导入声音，请点「导入声音文件…」。")
+            if choice == "custom" else
+            ("使用主题包「%s」的提示音。" % pack["name"] if pack is not None and (pack["sound"] or pack["chime"])
+             else "当前主题没有自带提示音，会播放默认提示音。") if choice == "theme" else
+            "程序自带的两声短音。")
+
+    def import_sound(self):
+        path, _ = QFileDialog.getOpenFileName(self, "导入提示音", "", "声音文件 (*.wav *.mp3 *.m4a *.aac *.ogg *.opus *.flac *.wma)")
+        if not path:
+            return
+        from media import tool
+        pending = notify.custom_file().with_name("custom-new.wav")
+        try:
+            seconds = notify.import_sound(path, converter=tool("ffmpeg"), target=pending)
+        except BridgeError as exc:
+            QMessageBox.warning(self, "提示音未导入", str(exc))
+            return
+        self.sound_pending = pending
+        self.sound_name = f"{Path(path).name}（{seconds:.1f} 秒）"
+        self.sound_choice.setCurrentIndex(self.sound_choice.findData("custom"))
+        self.refresh_sound_note()
+        self.preview_sound()
+
+    def sound_settings(self):
+        return {"choice": self.sound_choice.currentData(), "volume": self.sound_volume.value(), "name": self.sound_name}
+
+    def preview_sound(self):
+        played = notify.play_chime(fallback=QApplication.beep, sound=self.sound_settings(), pack=self.selected_pack(),
+                                   custom=self.custom_sound())
+        if played != "file":
+            self.sound_note.setText("这台电脑现在无法播放声音文件，已改用系统提示音。" if played else "这台电脑现在无法播放声音。")
 
     def pick_accent(self):
         from PySide6.QtWidgets import QColorDialog
@@ -718,15 +1036,34 @@ class Settings(QDialog):
             SSH(self.config["ssh"])
             self.config["voice"] = {**{k: f.text().strip() for k, f in self.voice_fields.items()},
                                     "language": self.voice_language.currentData()}
-            self.config["theme"] = {"mode": self.theme_mode.currentData(), "accent": self.theme_accent}
+            if self.background_choice.currentData() == "custom" and not (
+                    self.background_file and (DATA_DIR / "backgrounds" / self.background_file).is_file()):
+                raise BridgeError("背景图片选了「自定义图片」，但还没有选择图片。请点「选择图片…」，或改用其他背景。")
+            if self.sound_choice.currentData() == "custom" and not self.custom_sound().is_file():
+                raise BridgeError("提示音选了「自定义声音」，但还没有导入声音。请点「导入声音文件…」，或改用其他提示音。")
+            self.config["theme"] = {"mode": self.theme_mode.currentData(), "accent": self.theme_accent,
+                                    "pack": self.theme_pack.currentData(), "background": self.background_choice.currentData(),
+                                    "background_file": self.background_file, "card_opacity": self.card_opacity.value()}
+            self.config["sound"] = self.sound_settings()
+            self.config["reply_sound"] = self.sound_enabled.isChecked()
             self.config["windows"] = {"host": self.windows_host.text().strip()}
             if self.config["windows"]["host"]:
                 host_name(self.config["windows"]["host"])
+            if self.sound_pending is not None and self.sound_pending.is_file():
+                # A newly imported sound replaces the old one only now that the settings are being saved.
+                os.replace(self.sound_pending, notify.custom_file())
+                self.sound_pending = None
             save_config(self.config)
-        except BridgeError as exc:
-            QMessageBox.warning(self, "设置未保存", str(exc))
+            sweep_backgrounds(self.config["theme"]["background_file"])
+        except (BridgeError, OSError) as exc:
+            QMessageBox.warning(self, "设置未保存", str(exc) if isinstance(exc, BridgeError) else "无法写入设置或提示音文件。")
             return
         self.accept()
+
+    def reject(self):
+        if self.sound_pending is not None:
+            self.sound_pending.unlink(missing_ok=True)
+        super().reject()
 
 
 class ProjectPicker(QDialog):
@@ -954,8 +1291,10 @@ class Window(QMainWindow):
         self.resize(1420, 940)
         self.setMinimumSize(1080, 540)
         self.config = load_config()
-        global PALETTE
-        PALETTE = theme.palette(self.config.get("theme"))
+        global PALETTE, PACK, CARD_ALPHA
+        PACK, PALETTE, background, opacity = resolve_look(self.config)
+        CARD_ALPHA = round(255 * opacity / 100)
+        self.setWindowIcon(icon())
         self.tinted = []
         self.connection_configured = (DATA_DIR / "config.json").is_file()
         self.busy = False
@@ -1017,12 +1356,13 @@ class Window(QMainWindow):
         self.settings_menu = self.menuBar().addMenu("设置")
         self.settings_actions = {}
         for section, title in [("api", "API / Codex 连接"), ("ssh", "Ubuntu / SSH"),
-                               ("devices", "手机 / iPad 配对"), ("voice", "语音输入"), ("appearance", "外观 / 主题")]:
+                               ("devices", "手机 / iPad 配对"), ("voice", "语音输入"), ("appearance", "外观 / 主题"),
+                               ("sound", "提示音")]:
             action = self.settings_menu.addAction(title)
-            action.setIcon(line_icon({"api": "connection", "ssh": "terminal", "devices": "phone", "voice": "mic",
-                                      "appearance": "contrast"}[section]))
-            action.setProperty("glyph", {"api": "connection", "ssh": "terminal", "devices": "phone", "voice": "mic",
-                                      "appearance": "contrast"}[section])
+            glyph = {"api": "connection", "ssh": "terminal", "devices": "phone", "voice": "mic", "appearance": "contrast",
+                     "sound": "bell"}[section]
+            action.setIcon(line_icon(glyph))
+            action.setProperty("glyph", glyph)
             action.triggered.connect(lambda checked=False, section=section: self.settings(section))
             self.settings_actions[section] = action
         self.settings_menu.addSeparator()
@@ -1098,9 +1438,10 @@ class Window(QMainWindow):
         self.history_action.triggered.connect(self.show_history_dialog)
         self.history_menu.addSeparator()
         self.history_menu.aboutToShow.connect(self.load_history)
-        root = QWidget()
+        root = self.backdrop = Backdrop()
         self.setCentralWidget(root)
         use_theme(PALETTE)
+        self.backdrop.set_image(background)
         # The state pill sits at the right end of the menu bar, so the whole window is left for the work areas.
         self.badge = StatusBadge()
         self.badge.setObjectName("badge")
@@ -1255,7 +1596,7 @@ class Window(QMainWindow):
         terminal_header.addWidget(self.reply_translate)
         self.reply_sound = QCheckBox("提示音")
         self.reply_sound.setChecked(bool(self.config.get("reply_sound", True)))
-        self.reply_sound.setToolTip("自动刷新读到新的回复、或 Claude 等待你选择时响一声；窗口不在前台时任务栏图标同时变为黄色。")
+        self.reply_sound.setToolTip("换声音、导入自己的提示音和调音量在「设置 → 提示音」。自动刷新读到新的回复、或 Claude 等待你选择时响一声；窗口不在前台时任务栏图标同时变为黄色。")
         self.reply_sound.toggled.connect(self.reply_sound_toggled)
         terminal_header.addWidget(self.reply_sound)
         self.auto_refresh = QCheckBox("自动刷新")
@@ -1308,15 +1649,25 @@ class Window(QMainWindow):
             QTimer.singleShot(0, lambda: self.refresh(quiet=True) if self.reply_translate.isChecked() and not self.busy else None)
 
     def toggle_dark_mode(self, checked):
-        self.config["theme"] = {**theme.settings(self.config.get("theme")), "mode": "dark" if checked else "light"}
+        # The quick switch belongs to the basic theme: a theme pack brings its own mode, so it is put aside.
+        saved = theme.settings(self.config.get("theme"))
+        self.config["theme"] = {**saved, "mode": "dark" if checked else "light", "pack": ""}
         save_config(self.config)
         self.apply_theme()
+        if saved["pack"]:
+            self.statusBar().showMessage("已改用基础主题。主题包可在「设置 → 外观 / 主题」里重新选择。")
 
     def apply_theme(self):
         """Repaint the whole interface in the saved theme: stylesheet, cards and every tinted icon."""
-        global PALETTE
-        PALETTE = theme.palette(self.config.get("theme"))
+        global PALETTE, PACK, CARD_ALPHA
+        PACK, PALETTE, background, opacity = resolve_look(self.config)
+        CARD_ALPHA = round(255 * opacity / 100)
         use_theme(PALETTE)
+        self.backdrop.set_image(background)
+        if not self.reply_unseen:
+            self.setWindowIcon(icon())
+        with QSignalBlocker(self.reply_sound):
+            self.reply_sound.setChecked(bool(self.config.get("reply_sound", True)))
         self.dark_action.setChecked(PALETTE["mode"] == "dark")
         for target in self.findChildren(QPushButton) + self.findChildren(QToolButton) + self.menuBar().findChildren(QAction):
             glyph = target.property("glyph")
@@ -2436,9 +2787,12 @@ class Window(QMainWindow):
         if settled and signature != previous:
             self.announce_reply()
 
+    def play_reply_sound(self):
+        return notify.play_chime(fallback=QApplication.beep, sound=self.config.get("sound"), pack=PACK)
+
     def announce_reply(self):
         if self.reply_sound.isChecked():
-            notify.play_chime(fallback=QApplication.beep)
+            self.play_reply_sound()
         if self.isActiveWindow() and not self.isMinimized():
             self.statusBar().showMessage("已读到新的回复。")
             return
@@ -2467,7 +2821,7 @@ class Window(QMainWindow):
         save_config(self.config)
         if checked:
             # Let the user hear at once whether sound reaches their speakers.
-            notify.play_chime(fallback=QApplication.beep)
+            self.play_reply_sound()
 
     def reply_translation_toggled(self, checked):
         self.config["auto_translate_reply"] = checked

@@ -1,0 +1,268 @@
+"""Theme packs, a custom background picture and a custom reply sound in the desktop app. No SSH, model, network or audio device."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import wave
+import zipfile
+from unittest.mock import patch
+
+
+def main():
+    source_dir = Path(__file__).resolve().parents[1]
+    with tempfile.TemporaryDirectory(prefix="bridge-desktop-packs-") as directory:
+        data = Path(directory).resolve() / "data"
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        os.environ["CLAUDE_BRIDGE_DATA"] = str(data)
+        sys.path.insert(0, str(source_dir))
+
+        from PySide6.QtGui import QColor, QImage
+        from PySide6.QtWidgets import QApplication
+        import app as desktop
+        import core
+        import notify
+        import theme
+
+        config = core.defaults()
+        config["ssh"]["host"] = "synthetic-host"
+        config.update(auto_translate_reply=False)
+        core.atomic_json(data / "config.json", config)
+
+        class NoRemote:
+            def __init__(self, target):
+                pass
+
+            def action(self, *args, **kwargs):
+                raise AssertionError("Changing the look or the sound must not contact Ubuntu")
+
+            install = action
+
+        application = QApplication.instance() or QApplication([])
+        played, warnings = [], []
+
+        def play(*args, **kwargs):
+            played.append(kwargs)
+            return "file"
+
+        def picture(name, colour, size=(3200, 1600)):
+            image = QImage(*size, QImage.Format.Format_RGB32)
+            image.fill(QColor(colour))
+            path = Path(directory) / name
+            assert image.save(str(path))
+            return path
+
+        def tone(name, seconds=0.4):
+            path = Path(directory) / name
+            with wave.open(str(path), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(8000)
+                audio.writeframes((7000).to_bytes(2, "little", signed=True) * int(8000 * seconds))
+            return path
+
+        def image_of(icon):
+            return icon.pixmap(32, 32).toImage()
+
+        def settings(window, section, change, *, accept=True):
+            """Open the settings like the menu does, let `change` use the dialog, then save or cancel."""
+            dialog = desktop.Settings(window, section)
+            change(dialog)
+            if accept:
+                dialog.save()
+                assert dialog.result() == desktop.QDialog.DialogCode.Accepted, warnings
+                window.config = dialog.config
+                window.apply_theme()
+            else:
+                dialog.reject()
+            dialog.deleteLater()
+
+        def choose_file(path):
+            return patch("app.QFileDialog.getOpenFileName", return_value=(str(path), ""))
+
+        forbidden = AssertionError("No translation is involved")
+        with patch("app.SSH", NoRemote), patch("app.Translator", side_effect=forbidden), \
+             patch("app.CodexTranslator", side_effect=forbidden), patch("app.notify.play_chime", side_effect=play), \
+             patch("app.protect_key", side_effect=lambda key: "synthetic"), \
+             patch("app.QMessageBox.warning", side_effect=lambda *args: warnings.append(args[2])):
+            window = desktop.Window()
+            for timer in (window.timer, window.delivery_timer, window.layout_timer, window.draft_timer):
+                timer.stop()
+            window.resize(1200, 800)
+            window.show()
+            application.processEvents()
+            plain_icon, plain_send = image_of(window.windowIcon()), image_of(window.both_button.icon())
+            assert desktop.PACK is None and not window.backdrop.has_image() and desktop.CARD_ALPHA == 255
+            assert set(window.settings_actions) >= {"appearance", "sound"} and window.settings_actions["sound"].text() == "提示音"
+
+            # --- A theme pack changes colours, icons, the window icon and the background together -------------
+            def pick_christmas(dialog):
+                assert dialog.findChild(desktop.QTabWidget).count() == 6
+                names = [dialog.theme_pack.itemText(index) for index in range(dialog.theme_pack.count())]
+                assert names[0].startswith("基础主题") and {"圣诞", "春节", "智能体", "动漫"} <= set(names)
+                dialog.theme_pack.setCurrentIndex(dialog.theme_pack.findData("christmas"))
+                assert not dialog.theme_mode.isEnabled() and "圣诞" in dialog.accent_label.text()
+                assert "圣诞" in dialog.background_note.text()
+            settings(window, "appearance", pick_christmas)
+            assert desktop.PACK["id"] == "christmas" and desktop.PALETTE["accent"] == "#B3261E"
+            assert window.backdrop.has_image() and desktop.CARD_ALPHA == round(255 * 0.9)
+            assert image_of(window.windowIcon()) != plain_icon, "The pack's own window icon"
+            assert image_of(window.both_button.icon()) != plain_send, "The pack redraws the send icon"
+            shown = window.grab().toImage()
+            assert shown.pixelColor(6, window.height() - 40) != QColor(desktop.PALETTE["window"]), "The background picture is painted"
+            saved = json.loads((data / "config.json").read_text(encoding="utf-8"))["theme"]
+            assert saved["pack"] == "christmas" and saved["background"] == "theme"
+
+            # A new reply still turns the taskbar icon amber, and the pack's icon comes back afterwards.
+            themed_icon = image_of(window.windowIcon())
+            window.reply_unseen = True
+            window.setWindowIcon(desktop.icon(alert=True))
+            assert image_of(window.windowIcon()) == image_of(desktop.icon(alert=True)) != themed_icon
+            window.clear_reply_alert()
+            assert image_of(window.windowIcon()) == themed_icon
+
+            # --- The user's own picture as the background -------------------------------------------------------
+            original = picture("photo.png", "#D06030")
+            original_bytes = original.read_bytes()
+
+            def pick_photo(dialog):
+                with choose_file(original):
+                    dialog.pick_background()
+                assert dialog.background_choice.currentData() == "custom" and "已选择自己的图片" in dialog.background_note.text()
+                dialog.card_opacity.setValue(70)
+            settings(window, "appearance", pick_photo)
+            first = window.config["theme"]["background_file"]
+            stored = QImage(str(data / "backgrounds" / first))
+            assert (stored.width(), stored.height()) == (2560, 1280), "Reduced to a size a window can use"
+            assert original.read_bytes() == original_bytes, "The user's own file is never changed"
+            assert window.backdrop.path == data / "backgrounds" / first and desktop.CARD_ALPHA == round(255 * 0.7)
+            assert "rgba(" in desktop.PALETTE["inset_fill"]
+            corner = window.grab().toImage().pixelColor(4, window.height() - 40)
+            assert abs(corner.red() - 0xD0) < 12 and abs(corner.blue() - 0x30) < 12, "The custom picture shows at the window edge"
+            assert desktop.PACK["id"] == "christmas", "A custom background keeps the pack's colours and icons"
+
+            def pick_second(dialog):
+                with choose_file(picture("second.png", "#3060D0", (800, 600))):
+                    dialog.pick_background()
+            settings(window, "appearance", pick_second)
+            assert [file.name for file in (data / "backgrounds").iterdir()] == [window.config["theme"]["background_file"]] != [first], \
+                "The replaced picture is removed from Bridge's data"
+
+            for bad in (Path(directory) / "missing.png", Path(directory) / "text.png"):
+                if bad.name == "text.png":
+                    bad.write_text("not a picture")
+                dialog = desktop.Settings(window, "appearance")
+                kept = dialog.background_file
+                with choose_file(bad):
+                    dialog.pick_background()
+                assert dialog.background_file == kept and warnings and "图片" in warnings[-1]
+                dialog.reject()
+
+            def no_picture(dialog):
+                dialog.background_choice.setCurrentIndex(dialog.background_choice.findData("none"))
+            settings(window, "appearance", no_picture)
+            assert not window.backdrop.has_image() and desktop.CARD_ALPHA == 255 and desktop.PALETTE["inset_fill"].startswith("#")
+
+            # "Custom" without a picture is refused instead of silently showing nothing.
+            dialog = desktop.Settings(window, "appearance")
+            dialog.background_file = ""
+            dialog.background_choice.setCurrentIndex(dialog.background_choice.findData("custom"))
+            dialog.save()
+            assert dialog.result() != desktop.QDialog.DialogCode.Accepted and "还没有选择图片" in warnings[-1]
+            dialog.reject()
+
+            # --- A new pack is content: import a zip, no program update --------------------------------------------
+            archive = Path(directory) / "ocean.zip"
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr("theme.json", json.dumps({"name": "海洋", "mode": "dark", "accent": "#2299CC",
+                                                          "icons": {"copy": "M3 3h18v18H3Z"}, "chime": [[440, 0.1], [660, 0.1]]}))
+
+            def import_ocean(dialog):
+                with choose_file(archive):
+                    dialog.import_pack()
+                assert dialog.theme_pack.currentData() == "ocean" and "海洋（已导入）" == dialog.theme_pack.currentText()
+                dialog.background_choice.setCurrentIndex(dialog.background_choice.findData("theme"))
+                assert "没有背景图片" in dialog.background_note.text()
+            settings(window, "appearance", import_ocean)
+            assert desktop.PACK["id"] == "ocean" and desktop.PALETTE["mode"] == "dark" and window.dark_action.isChecked()
+            assert (data / "themes" / "ocean" / "theme.json").is_file() and not window.backdrop.has_image()
+            with choose_file(Path(directory) / "text.png"):
+                dialog = desktop.Settings(window, "appearance")
+                dialog.import_pack()
+                assert "主题包" in warnings[-1] and dialog.theme_pack.currentData() == "ocean"
+                dialog.reject()
+
+            # --- The reply sound: its own settings page, the pack's chime, an imported file, volume ---------------
+            played.clear()
+            window.announce_reply()
+            assert played[-1]["sound"] == {"choice": "default", "volume": 100, "name": ""} and played[-1]["pack"]["id"] == "ocean"
+
+            def follow_theme(dialog):
+                assert dialog.sound_enabled.isChecked() and dialog.sound_choice.currentData() == "default"
+                dialog.sound_choice.setCurrentIndex(dialog.sound_choice.findData("theme"))
+                assert "海洋" in dialog.sound_note.text()
+                dialog.sound_volume.setValue(60)
+                dialog.preview_sound()
+                assert played[-1]["sound"]["choice"] == "theme" and played[-1]["sound"]["volume"] == 60 and played[-1]["pack"]["id"] == "ocean"
+            settings(window, "sound", follow_theme)
+            assert window.config["sound"] == {"choice": "theme", "volume": 60, "name": ""}
+
+            # Cancelling after an import leaves no file behind and changes nothing.
+            def import_then_cancel(dialog):
+                with choose_file(tone("ding.wav")):
+                    dialog.import_sound()
+                assert dialog.sound_choice.currentData() == "custom" and "ding.wav（0.4 秒）" in dialog.sound_note.text()
+                assert played[-1]["custom"] == dialog.sound_pending and dialog.sound_pending.is_file(), "Heard at once, before saving"
+            settings(window, "sound", import_then_cancel, accept=False)
+            assert not list((data / "sounds").glob("custom*")) and window.config["sound"]["choice"] == "theme"
+
+            def import_and_save(dialog):
+                with choose_file(tone("ding.wav")):
+                    dialog.import_sound()
+            settings(window, "sound", import_and_save)
+            assert notify.custom_file(data).is_file() and not (data / "sounds" / "custom-new.wav").exists()
+            assert window.config["sound"]["choice"] == "custom" and window.config["sound"]["name"].startswith("ding.wav")
+            window.announce_reply()
+            assert played[-1]["sound"]["choice"] == "custom"
+
+            dialog = desktop.Settings(window, "sound")
+            with choose_file(Path(directory) / "text.png"):
+                dialog.import_sound()
+            assert "无法读取这个声音文件" in warnings[-1] and dialog.sound_pending is None
+            dialog.reject()
+
+            # The switch in the settings and the checkbox beside the reply are one setting.
+            def silence(dialog):
+                dialog.sound_enabled.setChecked(False)
+            count = len(played)
+            settings(window, "sound", silence)
+            assert not window.reply_sound.isChecked() and window.config["reply_sound"] is False
+            window.announce_reply()
+            assert len(played) == count, "Switched off: silent, and saving did not play the test sound"
+            window.reply_sound.setChecked(True)
+            assert window.config["reply_sound"] is True and len(played) == count + 1
+
+            # --- The quick dark-mode switch returns to the basic theme ----------------------------------------------
+            window.dark_action.trigger()
+            assert desktop.PACK is None and desktop.PALETTE["mode"] == "light" and window.config["theme"]["pack"] == ""
+            assert "基础主题" in window.statusBar().currentMessage()
+            assert image_of(window.windowIcon()) == plain_icon and image_of(window.both_button.icon()) == plain_send
+
+            # A pack that disappears from disk falls back to the basic theme at the next start.
+            window.config["theme"] = {**theme.settings(window.config["theme"]), "pack": "no-longer-there"}
+            core.save_config(window.config)
+            window.closing = True
+            window.close()
+            reopened = desktop.Window()
+            assert desktop.PACK is None and desktop.PALETTE["accent"] == theme.DEFAULT_ACCENT
+            reopened.closing = True
+            reopened.close()
+            application.processEvents()
+        print("Desktop theme packs UI: pack colours/icons/background/window icon, custom picture, imported pack, "
+              "sound page with theme and imported sound, one sound switch, fallbacks OK")
+
+
+if __name__ == "__main__":
+    main()
