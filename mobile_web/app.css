@@ -39,7 +39,7 @@ h2 { font-size: 17px; font-weight: 700; color: var(--heading); }
 .muted { color: var(--muted); font-size: 13px; }
 .error-text { color: var(--danger); font-size: 14px; min-height: 22px; }
 .brand { display: flex; align-items: center; gap: 11px; }
-.brand-mark { width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center; background: var(--blue); color: var(--white); border-radius: 5px; font: 700 20px/1 system-ui, sans-serif; }
+.brand-mark { width: 30px; height: 30px; display: block; flex-shrink: 0; border-radius: 7px; }
 .app-view { max-width: 1600px; margin-inline: auto; }
 .app-header { padding: max(17px, env(safe-area-inset-top)) max(26px, env(safe-area-inset-right)) 17px max(26px, env(safe-area-inset-left)); display: flex; justify-content: space-between; align-items: center; gap: 16px; border-bottom: 1px solid var(--line); }
 .header-actions { display: flex; align-items: center; gap: 10px; }
@@ -166,7 +166,7 @@ input[type=checkbox] { accent-color: var(--blue); width: 17px; height: 17px; mar
   h1 { font-size: 20px; }
   .app-header { padding: max(9px, env(safe-area-inset-top)) max(15px, env(safe-area-inset-right)) 8px max(15px, env(safe-area-inset-left)); gap: 8px; }
   .brand { gap: 8px; }
-  .brand-mark { width: 25px; height: 25px; font-size: 17px; }
+  .brand-mark { width: 26px; height: 26px; border-radius: 6px; }
   .header-actions { gap: 1px; }
   .header-actions .text-button { padding-inline: 8px; font-size: 12px; }
   .connection-state { font-size: 11px; gap: 5px; }

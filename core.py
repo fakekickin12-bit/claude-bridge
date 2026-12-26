@@ -422,7 +422,7 @@ def defaults():
     return {"schema_version": 2, "provider": "OpenAI", "profiles": {name: make_profile(name) for name in PRESETS},
             "ssh": {"host": "ubuntu", "session": "bridge-desktop", "cwd": "~/ClaudeBridgeWorkspace",
                     "transport": "desktop", "desktop_bin": "claude-desktop"}, "auto_enter": False,
-            "pane_sizes": [460, 280], "auto_translate_reply": False,
+            "pane_sizes": [460, 280], "auto_translate_reply": False, "reply_sound": True,
             # Offline voice input: paths to a local whisper.cpp program and model.
             "voice": {"binary": "", "model": "", "language": "zh"},
             # Optional second cockpit target: a remote Windows host reached by SSH.

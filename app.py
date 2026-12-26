@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -9,8 +10,9 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, QThreadPool, QTimer, Qt, Signal, QUrl
+from PySide6.QtCore import QByteArray, QEvent, QObject, QRectF, QRunnable, QSignalBlocker, QThreadPool, QTimer, Qt, Signal, QUrl
 from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
     QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSplitter, QTabWidget, QToolButton,
@@ -21,6 +23,8 @@ from core import (APP_DIR, DATA_DIR, PRESETS, BridgeError, CodexTranslator, SSH,
                   reasoning_options, save_config, send_fingerprint, unprotect_key, validate_text)
 from media import build_bundle, check_cancel, compose_prompt, discard_bundle, kind, upload_bundle
 from drafts import DraftStore, history_references, new_draft_id
+import brand
+import notify
 import voice
 from desktop_link import WindowsHost, host_name
 from device_auth import pairing_url
@@ -29,17 +33,21 @@ from reply_translations import IncrementalReply, ReplyCache, translation_key, tr
 STYLE = """
 QWidget { color: #192E47; font-family: 'Microsoft YaHei UI'; font-size: 13px; }
 QMainWindow, QDialog { background: #EDF2F7; }
-QLabel#brand { font-size: 26px; font-weight: 700; color: #173D68; }
+QLabel#brand { font-size: 22px; font-weight: 700; color: #173D68; }
 QLabel#subtitle, QLabel#muted { color: #60758C; }
 QLabel#muted[attention="true"] { color: #956600; background: #FFF2BD; padding: 3px 5px; border-radius: 4px; font-weight: 600; }
 QLabel#section { font-size: 16px; font-weight: 600; }
-QLabel#badge { background: #D6E5F7; color: #285B91; padding: 7px 12px; border-radius: 12px; }
+QLabel#badge { background: #D6E5F7; color: #285B91; padding: 6px 14px; border-radius: 14px; font-weight: 600; }
+QLabel#badge[tone="busy"] { background: #2466AE; color: white; }
+QLabel#badge[tone="good"] { background: #D5F0E3; color: #17694C; }
+QLabel#badge[tone="warn"] { background: #FFE9A8; color: #7A5200; }
+QLabel#newReply { background: #FFD24A; color: #17355A; padding: 3px 10px; border-radius: 10px; font-weight: 700; }
 QPlainTextEdit { background: white; border: 1px solid #CAD7E5; border-radius: 7px;
     padding: 12px; selection-background-color: #BCD7FA; }
 QPlainTextEdit:focus { border: 1px solid #3577C6; }
 QPlainTextEdit#terminal { background: #172F48; color: #D6E7F8; font-family: Consolas; font-size: 14px; }
-QSplitter#conversationSplitter::handle:vertical { background: #D4DFEC; border-radius: 4px; margin: 3px 0; }
-QSplitter#conversationSplitter::handle:vertical:hover { background: #83A6CD; }
+QSplitter#conversationSplitter::handle:vertical { background: #DCE6F1; border-radius: 2px; margin: 3px 0; }
+QSplitter#conversationSplitter::handle:vertical:hover { background: #9DB9DA; }
 QLineEdit, QComboBox { background: #FFFFFF; border: 1px solid #BDCCDE; border-radius: 5px;
     padding: 7px 9px; min-height: 20px; }
 QComboBox::drop-down { width: 24px; border: 0; }
@@ -67,6 +75,7 @@ QMenu::item { padding: 8px 24px; }
 """
 
 REPLY_READ_TIMEOUT = 60
+WINDOW_TITLE = "Claude Bridge · 中文指令直达 Ubuntu"
 
 
 def label(text, name=None, wrap=False):
@@ -102,15 +111,33 @@ def menu_text(value):
     return str(value).replace("&", "&&")
 
 
-def icon():
-    image = QPixmap(64, 64)
-    image.fill(QColor("#2466AE"))
-    painter = QPainter(image)
-    painter.setPen(QColor("white"))
-    painter.setFont(QFont("Segoe UI", 26, QFont.Weight.Bold))
-    painter.drawText(image.rect(), Qt.AlignmentFlag.AlignCenter, "B")
-    painter.end()
-    return QIcon(image)
+def icon(alert=False):
+    """The Bridge mark at title-bar and taskbar sizes; amber while a reply is waiting to be seen."""
+    result = QIcon()
+    for size in (16, 20, 24, 32, 40, 48, 64, 128, 256):
+        renderer = QSvgRenderer(QByteArray(brand.icon_svg(alert, small=size <= 24).encode("utf-8")))
+        image = QPixmap(size, size)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        renderer.render(painter, QRectF(0, 0, size, size))
+        painter.end()
+        result.addPixmap(image)
+    return result
+
+
+class StatusBadge(QLabel):
+    """The state pill in the header. Its colour follows what its text says."""
+    GOOD = {"已发送到客户端", "已载入客户端草稿"}
+    WARN = {"结果未确认", "待重新翻译", "操作未完成", "请先设置连接"}
+
+    def setText(self, text):
+        super().setText(text)
+        tone = "good" if text in self.GOOD else "warn" if text in self.WARN else "busy" if text.startswith("正在") else "idle"
+        if self.property("tone") != tone:
+            self.setProperty("tone", tone)
+            self.style().unpolish(self)
+            self.style().polish(self)
 
 
 def attachment_icon():
@@ -857,7 +884,7 @@ class Window(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Claude Bridge · 中文指令直达 Ubuntu")
+        self.setWindowTitle(WINDOW_TITLE)
         self.setWindowIcon(icon())
         self.resize(1420, 940)
         self.setMinimumSize(1080, 540)
@@ -896,6 +923,9 @@ class Window(QMainWindow):
         self.capture_pending = False
         self.reply_context = ""
         self.reply_turn_id = ""
+        # The last reply the user was told about, and whether one is still waiting to be seen.
+        self.reply_announced = None
+        self.reply_unseen = False
         self.pending_reply_context = ""
         self.current_target_title = ""
         self.current_target_host = ""
@@ -971,20 +1001,29 @@ class Window(QMainWindow):
         root = QWidget()
         self.setCentralWidget(root)
         content = QVBoxLayout(root)
-        content.setContentsMargins(28, 27, 28, 18)
-        content.setSpacing(16)
+        content.setContentsMargins(28, 18, 28, 16)
+        content.setSpacing(14)
         header = QHBoxLayout()
+        header.setSpacing(12)
+        mark = QLabel()
+        mark.setPixmap(icon().pixmap(44, 44))
+        mark.setFixedSize(44, 44)
+        header.addWidget(mark, 0, Qt.AlignmentFlag.AlignVCenter)
         title_area = QVBoxLayout()
+        title_area.setSpacing(1)
         title_area.addWidget(label("把想法交给 Claude", "brand"))
         title_area.addWidget(label("中文指令 → 英文翻译 → Ubuntu Claude 桌面客户端", "subtitle"))
         header.addLayout(title_area)
         header.addStretch()
-        self.badge = label("准备就绪", "badge")
-        header.addWidget(self.badge)
+        self.badge = StatusBadge()
+        self.badge.setObjectName("badge")
+        self.badge.setText("准备就绪")
+        self.badge.setAccessibleName("当前状态")
+        header.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignVCenter)
         content.addLayout(header)
         self.body_splitter = QSplitter(Qt.Orientation.Vertical)
         self.body_splitter.setObjectName("conversationSplitter")
-        self.body_splitter.setHandleWidth(12)
+        self.body_splitter.setHandleWidth(10)
         compose_area = QWidget()
         compose = QVBoxLayout(compose_area)
         compose.setContentsMargins(0, 0, 0, 0)
@@ -1092,6 +1131,9 @@ class Window(QMainWindow):
         terminal_header = QHBoxLayout()
         self.reply_heading = label("Claude 回复", "section")
         terminal_header.addWidget(self.reply_heading)
+        self.reply_new = label("有新回复", "newReply")
+        self.reply_new.setVisible(False)
+        terminal_header.addWidget(self.reply_new, 0, Qt.AlignmentFlag.AlignVCenter)
         self.reply_translation_status = label("", "muted")
         self.reply_translation_status.setWordWrap(True)
         terminal_header.addWidget(self.reply_translation_status, 1)
@@ -1102,6 +1144,11 @@ class Window(QMainWindow):
         self.reply_translate.setToolTip("激活后随回复分段译成中文；关闭显示原文。只翻译新增完整段落或句子，代码和链接保留原样。")
         self.reply_translate.toggled.connect(self.reply_translation_toggled)
         terminal_header.addWidget(self.reply_translate)
+        self.reply_sound = QCheckBox("提示音")
+        self.reply_sound.setChecked(bool(self.config.get("reply_sound", True)))
+        self.reply_sound.setToolTip("自动刷新读到新的回复、或 Claude 等待你选择时响一声；窗口不在前台时任务栏图标同时变为黄色。")
+        self.reply_sound.toggled.connect(self.reply_sound_toggled)
+        terminal_header.addWidget(self.reply_sound)
         self.auto_refresh = QCheckBox("自动刷新")
         terminal_header.addWidget(self.auto_refresh)
         self.refresh_button = button("刷新", self.refresh)
@@ -2216,7 +2263,55 @@ class Window(QMainWindow):
                                          if self.reply_awaiting_input else self.reply_read_status)
                                         or "显示当前任务的回复和新增内容。拖动上方分隔条调整阅读区高度。")
         self.render_reply()
+        self.note_reply_arrival()
         self.maybe_translate_reply()
+
+    def note_reply_arrival(self):
+        """Tell the user once when a refresh brings a finished reply or a question they have not seen."""
+        conversation = (self.config["ssh"]["host"], self.reply_context)
+        settled = not self.reply_generating and bool(self.reply_original or self.reply_awaiting_input)
+        signature = conversation + ((self.reply_turn_id, hashlib.sha256(self.reply_original.encode("utf-8")).hexdigest(),
+                                     self.reply_awaiting_input) if settled else (None,))
+        previous = self.reply_announced
+        self.reply_announced = signature if settled or previous is None or previous[:2] != conversation else previous
+        if previous is None or previous[:2] != conversation:
+            # The first read of a conversation shows what was already there; that is not news.
+            return
+        if settled and signature != previous:
+            self.announce_reply()
+
+    def announce_reply(self):
+        if self.reply_sound.isChecked():
+            notify.play_chime(fallback=QApplication.beep)
+        if self.isActiveWindow() and not self.isMinimized():
+            self.statusBar().showMessage("已读到新的回复。")
+            return
+        self.reply_unseen = True
+        self.reply_new.setVisible(True)
+        self.setWindowIcon(icon(alert=True))
+        self.setWindowTitle("● 有新回复 · Claude Bridge")
+        QApplication.alert(self)
+
+    def clear_reply_alert(self):
+        if not self.reply_unseen:
+            return
+        self.reply_unseen = False
+        self.reply_new.setVisible(False)
+        self.setWindowIcon(icon())
+        self.setWindowTitle(WINDOW_TITLE)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.ActivationChange, QEvent.Type.WindowStateChange) \
+                and self.isActiveWindow() and not self.isMinimized():
+            self.clear_reply_alert()
+
+    def reply_sound_toggled(self, checked):
+        self.config["reply_sound"] = checked
+        save_config(self.config)
+        if checked:
+            # Let the user hear at once whether sound reaches their speakers.
+            notify.play_chime(fallback=QApplication.beep)
 
     def reply_translation_toggled(self, checked):
         self.config["auto_translate_reply"] = checked

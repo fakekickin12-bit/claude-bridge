@@ -42,6 +42,7 @@ jobs:
           python tests/desktop_drafts_ui.py
           python tests/desktop_voice_ui.py
           python tests/desktop_windows_ui.py
+          python tests/desktop_notify_ui.py
       - name: Windows desktop helper under Windows PowerShell
         run: python tests/windows_helper_checks.py
       - name: Mobile UI
@@ -52,6 +53,7 @@ jobs:
           node tests/mobile_delivery_ui.js
           node tests/mobile_drafts_ui.js
           node tests/mobile_voice_ui.js
+          node tests/mobile_notify_ui.js
           node tests/mobile_desktop_ui.js
   ubuntu-helper:
     runs-on: ubuntu-latest

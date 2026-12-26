@@ -1,6 +1,21 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 
+import os
+import subprocess
+import sys
+
+
+def bridge_icon():
+    """The program icon is drawn from brand.py at build time; without it the build keeps the default icon."""
+    target = os.path.join(SPECPATH, 'build', 'claude-bridge.ico')
+    try:
+        subprocess.run([sys.executable, os.path.join(SPECPATH, 'scripts', 'make_icon.py'), target], check=True, timeout=180)
+        return target
+    except Exception:
+        return None
+
+
 a = Analysis(
     ['app.py'],
     pathex=[],
@@ -34,6 +49,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=bridge_icon(),
 )
 
 collection = COLLECT(

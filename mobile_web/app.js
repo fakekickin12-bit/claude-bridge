@@ -44,7 +44,7 @@
     notice: byId("notice"), workspace: document.querySelector(".workspace"),
     recovery: byId("request-recovery"), recoveryDescription: byId("recovery-description"),
     retryRequest: byId("retry-request-button"), abandonRequest: byId("abandon-request-button"),
-    replyHeading: byId("reply-heading"), replyToggle: byId("translate-reply-button"),
+    replyHeading: byId("reply-heading"), replyToggle: byId("translate-reply-button"), replySound: byId("reply-sound-button"),
     refresh: byId("refresh-button"), replyStatus: byId("reply-status"), replyText: byId("reply-text"),
     replyEmpty: byId("reply-empty"), replyUpdated: byId("reply-updated"), replyNew: byId("reply-new"),
     history: byId("history-list"), historyEmpty: byId("history-empty"),
@@ -72,6 +72,13 @@
   const voiceMaxSeconds = 120;
   let voiceCapture = null;
   let voiceBusy = false;
+  // Reply notice: the last reply the user was told about, and whether one still waits to be seen.
+  const pageTitle = document.title || "Claude Bridge";
+  let replySound = true;
+  let replyAnnounced = null;
+  let replyUnseen = false;
+  let chimeContext = null;
+  let alertIcon;
   let attachmentItems = [];
   let uploadCount = 0;
   let pendingJob = null;
@@ -161,6 +168,7 @@
     if (lastUncertain && !receiptJobs.has(lastUncertain.id)) receiptJobs.set(lastUncertain.id, lastUncertain);
     ui.autoEnter.checked = stored.autoEnter !== false;
     replyTranslated = stored.replyTranslated === true;
+    replySound = stored.replySound !== false;
     restoreDraftList(stored);
     renderAttachments();
     renderDraftState();
@@ -510,7 +518,7 @@
       localStorage.setItem(storageKey, JSON.stringify({
         source: ui.source.value, english: ui.english.value, boundSource, revision: draftRevision, draftId,
         profile: selectedProfile, attachments: attachmentItems, autoEnter: ui.autoEnter.checked,
-        replyTranslated, pendingJob, pendingReplyJob, lastUncertain, receiptJobs: [...receiptJobs.values()], replyNavigation
+        replyTranslated, replySound, pendingJob, pendingReplyJob, lastUncertain, receiptJobs: [...receiptJobs.values()], replyNavigation
       }));
       if (listChanged) {
         draftListDirty = true;
@@ -1076,6 +1084,7 @@
     ui.profile.disabled = Boolean(pendingJob || posting);
     ui.autoEnter.disabled = Boolean(pendingJob || posting);
     ui.replyToggle.setAttribute("aria-pressed", String(replyTranslated));
+    ui.replySound?.setAttribute("aria-pressed", String(replySound));
     ui.checkedUbuntu.hidden = !lastUncertain;
     for (const button of ui.attachments.querySelectorAll("button")) button.disabled = Boolean(pendingJob || posting);
     if (ui.draftSelect) ui.draftSelect.disabled = localBusy || voiceActive() || !parkedDrafts.length;
@@ -1431,8 +1440,85 @@
     return failed;
   }
 
+  function playChime() {
+    // Two short rising notes. Browsers only allow sound after the user has touched the page.
+    try {
+      const Context = globalThis.AudioContext || globalThis.webkitAudioContext;
+      if (!Context) return;
+      chimeContext = chimeContext || new Context();
+      chimeContext.resume?.();
+      const start = chimeContext.currentTime + 0.02;
+      for (const [frequency, offset, length] of [[659.25, 0, 0.11], [987.77, 0.11, 0.2]]) {
+        const oscillator = chimeContext.createOscillator();
+        const gain = chimeContext.createGain();
+        oscillator.frequency.value = frequency;
+        gain.gain.setValueAtTime(0.0001, start + offset);
+        gain.gain.exponentialRampToValueAtTime(0.2, start + offset + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + offset + length);
+        oscillator.connect(gain);
+        gain.connect(chimeContext.destination);
+        oscillator.start(start + offset);
+        oscillator.stop(start + offset + length + 0.02);
+      }
+    } catch (_) {
+      // Sound is optional; the title and icon still show the new reply.
+    }
+  }
+
+  function replyInView() {
+    // On a phone the reply is one of three tabs; on a wide screen it is always on the page.
+    const narrow = typeof window.matchMedia === "function" && window.matchMedia("(max-width: 700px)").matches;
+    return !document.hidden && (!narrow || activeTab === "reply");
+  }
+
+  async function showReplyAlert(alert) {
+    document.title = alert ? `● 新回复 · ${pageTitle}` : pageTitle;
+    const link = typeof document.querySelector === "function" ? document.querySelector('link[rel="icon"]') : null;
+    if (!link) return;
+    if (!alert) {
+      link.href = "/icon.svg";
+      return;
+    }
+    if (alertIcon === undefined) {
+      try {
+        // The same drawing as the normal icon, with the amber tile of the desktop alert icon.
+        const drawing = await (await fetch("/icon.svg", {credentials: "same-origin"})).text();
+        alertIcon = "data:image/svg+xml," + encodeURIComponent(drawing.replace("#3585dc", "#ffd24a").replace("#1a4c88", "#f0a012")
+          .replaceAll("#ffffff", "#17355a").replaceAll("#cfe3fa", "#6b4a05"));
+      } catch (_) {
+        alertIcon = "";
+      }
+    }
+    if (alertIcon && replyUnseen) link.href = alertIcon;
+  }
+
+  function clearReplyAlert() {
+    if (!replyUnseen || !replyInView()) return;
+    replyUnseen = false;
+    showReplyAlert(false);
+  }
+
+  function noteReplyArrival(reply) {
+    // Announce a finished reply or a waiting question once. The first read of a
+    // conversation shows what was already there, and a growing reply stays quiet.
+    if (!reply || reply.loading || reply.error || !reply.context) return;
+    const settled = !reply.generating && Boolean(reply.text || reply.awaiting_input === true);
+    const signature = `${reply.context}|` + (settled ? `${reply.turn_id || ""}|${reply.source_hash || ""}|${reply.awaiting_input === true}` : "");
+    const previous = replyAnnounced;
+    const sameConversation = previous !== null && previous.startsWith(`${reply.context}|`);
+    if (settled || !sameConversation) replyAnnounced = signature;
+    if (!sameConversation || !settled || signature === previous) return;
+    if (replySound) playChime();
+    if (!replyInView()) {
+      replyUnseen = true;
+      showReplyAlert(true);
+    }
+  }
+
   function renderReply() {
     const matched = currentReply();
+    noteReplyArrival(matched);
+    clearReplyAlert();
     const reply = matched || {};
     const reading = serverState?.reply || {};
     const readingContextMatches = (!replyNavigation?.context || reading.context === replyNavigation.context) &&
@@ -1771,6 +1857,7 @@
     ui.workspace.dataset.activeTab = tab;
     for (const button of document.querySelectorAll("[data-tab]")) button.setAttribute("aria-selected", String(button.dataset.tab === tab));
     if (tab === "reply") ui.replyNew.hidden = true;
+    clearReplyAlert();
     if (tab === "history") loadHistory();
   }
 
@@ -1814,6 +1901,13 @@
   });
   ui.enterSession?.addEventListener("click", () => switchProject(chosenProjectId, chosenSessionId));
   ui.replyToggle.addEventListener("click", toggleReplyTranslation);
+  ui.replySound?.addEventListener("click", () => {
+    replySound = !replySound;
+    saveDraft();
+    renderControls();
+    // Inside this tap the browser lets the page start audio, so later replies can chime.
+    if (replySound) playChime();
+  });
   ui.retryRequest.addEventListener("click", retryOriginalRequest);
   ui.abandonRequest.addEventListener("click", abandonMissingRequest);
   ui.checkedUbuntu.addEventListener("click", () => {
@@ -1868,6 +1962,7 @@
     });
   }
   document.addEventListener("visibilitychange", async () => {
+    clearReplyAlert();
     if (!document.hidden && authenticated) {
       await loadState();
       refreshJobs();
