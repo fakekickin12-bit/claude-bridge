@@ -100,7 +100,7 @@ QLabel#brand { font-size: 22px; font-weight: 700; color: $heading; }
 QLabel#subtitle, QLabel#muted { color: $muted; }
 QLabel#muted[attention="true"] { color: $attention_text; background: $attention_bg; padding: 3px 5px; border-radius: 4px; font-weight: 600; }
 QLabel#section { font-size: 16px; font-weight: 600; }
-QLabel#badge { background: $accent_soft; color: $accent_text; padding: 6px 14px; border-radius: 14px; font-weight: 600; }
+QLabel#badge { background: $accent_soft; color: $accent_text; padding: 3px 12px; border-radius: 11px; font-weight: 600; }
 QLabel#badge[tone="busy"] { background: $accent; color: $on_accent; }
 QLabel#badge[tone="good"] { background: $good_bg; color: $good_text; }
 QLabel#badge[tone="warn"] { background: $warn_bg; color: $warn_text; }

@@ -549,6 +549,8 @@ class SSH:
         if not result.get("ok"):
             error = BridgeError(result.get("error", "Ubuntu 操作失败"))
             error.not_submitted = result.get("not_submitted") is True
+            # A short machine-readable reason, for example "session_setup": the page has no session yet.
+            error.hint = result["hint"] if isinstance(result.get("hint"), str) else ""
             raise error
         return result
 

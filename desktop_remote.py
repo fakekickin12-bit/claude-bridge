@@ -189,6 +189,27 @@ def new_code_target(attrs, controls):
             "selector_ids": [node_attributes(n).get("id", "") for n in (environments[0], folders[0])]}
 
 
+def code_setup_reason(route, controls):
+    """Why this Code page cannot receive an instruction yet, in terms the user can act on."""
+    if route not in CODE_NEW_PATHS:
+        return ("当前 Code 页面不是这台 Ubuntu 上的本机会话（可能是云端会话或其他页面）。"
+                "请在 Ubuntu 打开一个本机会话，或用 Bridge 的「切换项目」进入已有会话。")
+    visible = [n.name for n in buttons(controls) if showing(n)]
+    environments = [name[len("Environment: "):].strip() for name in visible if name.startswith("Environment: ")]
+    folders = [name[len("Folder: "):].strip() for name in visible if name.startswith("Folder: ")]
+    if not environments:
+        return "Code 新会话还没有选择运行环境。请在 Ubuntu 把环境选为 This computer 并选择项目目录，或用 Bridge 的「切换项目」进入已有会话。"
+    if len(environments) > 1:
+        return "Code 新会话里出现了多个运行环境选项，无法确认目标。请在 Ubuntu 查看后重试。"
+    if environments[0] != "This computer":
+        return f"Code 新会话的运行环境是「{environments[0][:60]}」，Bridge 只向 This computer 发送。请在 Ubuntu 把环境改为 This computer。"
+    if not folders:
+        return "Code 新会话还没有选择项目目录。请在 Ubuntu 选择项目文件夹，或用 Bridge 的「切换项目」进入已有会话。"
+    if len(folders) > 1:
+        return "Code 新会话里出现了多个项目目录选项，无法确认目标。请在 Ubuntu 查看后重试。"
+    return f"Code 新会话选择的目录「{folders[0][:160]}」在这台 Ubuntu 上找不到或不是完整路径。请在 Ubuntu 重新选择项目目录。"
+
+
 def conversation_context(process_id, uri, new_target=None):
     identity = str(process_id) + "|" + uri
     if urlsplit(uri).path in CODE_NEW_PATHS:
@@ -1889,7 +1910,7 @@ def status():
     reason = "可以接收指令" if input_ready and visible else (
         "Ubuntu 桌面已锁定，请先解锁" if locked else
         QUESTION_WAIT_REASON if question is not None else
-        "请在 Ubuntu 的 Code 新会话中选择 This computer 和项目目录" if not session_ready else
+        code_setup_reason(route, controls) if not session_ready else
         "Claude Code 要求重新登录。请在 Ubuntu 点 Sign in again 完成验证。" if is_code and "Sign in again" in names else
         "Claude Code 正在等待你处理提问或权限请求" if approval else
         "请查看客户端当前草稿、任务或弹窗" if not input_ready else window_error)
@@ -1899,7 +1920,7 @@ def status():
                    "当前客户端运行时追加消息入口尚未就绪，请到 Ubuntu 查看。" if busy and not running_input else reason)
     return {"context": context, "title": attrs.get("Title", "Claude"), "mode": mode, "draft": draft,
             "process_id": process_id, "new_session": new_session,
-            "setup_visible": setup_visible,
+            "setup_visible": setup_visible, "session_ready": bool(session_ready),
             "workspace": new_target["workspace"] if new_target else None,
             "session_id": route if is_code and CODE_LOCAL_SESSION.fullmatch(route) else None,
             "attachments": attachments, "busy": busy, "dialogs": dialogs,
@@ -1926,7 +1947,12 @@ def check_ready(request):
     if request.get("context") and request["context"] != state["context"]:
         raise DesktopError("Ubuntu 已切换对话或重启客户端，已停止发送。请重新检查目标。")
     if not eligible(state):
-        raise DesktopError("Claude 客户端尚未就绪：" + state.get("send_reason" if for_send else "reason", "请保留或处理现有草稿/附件，关闭弹窗，或等待当前回复完成。"))
+        error = DesktopError("Claude 客户端尚未就绪：" + state.get("send_reason" if for_send else "reason", "请保留或处理现有草稿/附件，关闭弹窗，或等待当前回复完成。"))
+        if state.get("session_ready") is False and not state.get("locked"):
+            # Nothing is wrong with the message: the page has no session to receive it.
+            # Bridge can offer the project list or the remote desktop to fix that.
+            error.hint = "session_setup"
+        raise error
     try:
         target_window = input_window()
     except WindowUnavailable:

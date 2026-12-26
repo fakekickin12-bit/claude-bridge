@@ -90,6 +90,29 @@ def icon(alert=False):
     return result
 
 
+class HintLabel(QLabel):
+    """A one-line note that never widens the window; the full text is in its tooltip.
+
+    With hide_when_empty the label takes no room at all until it has something to say.
+    """
+    def __init__(self, hide_when_empty=False):
+        super().__init__()
+        self.hide_when_empty = hide_when_empty
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
+        if hide_when_empty:
+            self.setVisible(False)
+
+    def setText(self, text):
+        super().setText(text)
+        self.setToolTip(text)
+        if self.hide_when_empty:
+            self.setVisible(bool(text))
+
+    def clear(self):
+        self.setText("")
+
+
 class StatusBadge(QLabel):
     """The state pill in the header. Its colour follows what its text says."""
     GOOD = {"已发送到客户端", "已载入客户端草稿"}
@@ -250,6 +273,7 @@ class Job(QRunnable):
             result = self.work()
         except Exception as exc:
             message = str(exc) if isinstance(exc, BridgeError) else f"操作失败（{type(exc).__name__}）。请检查配置。"
+            self.hint = getattr(exc, "hint", "") if isinstance(exc, BridgeError) else ""
             self.signals.failed.emit(message)
         else:
             self.signals.done.emit(result)
@@ -1076,34 +1100,19 @@ class Window(QMainWindow):
         self.history_menu.aboutToShow.connect(self.load_history)
         root = QWidget()
         self.setCentralWidget(root)
-        page = QVBoxLayout(root)
-        page.setContentsMargins(0, 0, 0, 0)
-        page.setSpacing(0)
-        appbar = QFrame()
-        appbar.setObjectName("appbar")
-        header = QHBoxLayout(appbar)
-        header.setContentsMargins(28, 12, 28, 12)
-        header.setSpacing(12)
         use_theme(PALETTE)
-        mark = QLabel()
-        mark.setPixmap(icon().pixmap(44, 44))
-        mark.setFixedSize(44, 44)
-        header.addWidget(mark, 0, Qt.AlignmentFlag.AlignVCenter)
-        title_area = QVBoxLayout()
-        title_area.setSpacing(1)
-        title_area.addWidget(label("把想法交给 Claude", "brand"))
-        title_area.addWidget(label("中文指令 → 英文翻译 → Ubuntu Claude 桌面客户端", "subtitle"))
-        header.addLayout(title_area)
-        header.addStretch()
+        # The state pill sits at the right end of the menu bar, so the whole window is left for the work areas.
         self.badge = StatusBadge()
         self.badge.setObjectName("badge")
         self.badge.setText("准备就绪")
         self.badge.setAccessibleName("当前状态")
-        header.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignVCenter)
-        page.addWidget(appbar)
-        content = QVBoxLayout()
-        content.setContentsMargins(22, 12, 22, 10)
-        page.addLayout(content, 1)
+        self.badge_corner = QWidget(self.menuBar())
+        corner_layout = QHBoxLayout(self.badge_corner)
+        corner_layout.setContentsMargins(0, 2, 12, 2)
+        corner_layout.addWidget(self.badge)
+        self.menuBar().setCornerWidget(self.badge_corner, Qt.Corner.TopRightCorner)
+        content = QVBoxLayout(root)
+        content.setContentsMargins(14, 8, 14, 6)
         self.body_splitter = QSplitter(Qt.Orientation.Vertical)
         self.body_splitter.setObjectName("conversationSplitter")
         self.body_splitter.setHandleWidth(8)
@@ -1136,7 +1145,7 @@ class Window(QMainWindow):
                 self.attach_button = QToolButton()
                 self.attach_button.setIcon(line_icon("paperclip"))
                 self.attach_button.setProperty("glyph", "paperclip")
-                self.attach_button.setToolTip("载入附件，也可直接拖入图片、视频或文件")
+                self.attach_button.setToolTip("载入附件。也可直接拖入图片、视频或文件，或按 Ctrl+V 粘贴截图；视频以抽帧预览和元数据载入 Claude。")
                 self.attach_button.setAccessibleName("载入附件")
                 self.attach_button.setFixedSize(30, 28)
                 self.attach_button.setAutoRaise(True)
@@ -1183,8 +1192,10 @@ class Window(QMainWindow):
         editors.setHandleWidth(18)
         editors.setMinimumHeight(110)
         compose.addWidget(editors, 1)
-        self.note = label("可先检查英文稿，也可一键翻译并发送。代码块与内联代码会原样保留。", "muted", True)
-        compose.addWidget(self.note)
+        # One line beside the buttons instead of a row of its own; the full text is in its tooltip.
+        self.note = HintLabel()
+        self.note.setObjectName("muted")
+        self.note.setText("可先检查英文稿，也可一键翻译并发送。代码块与内联代码会原样保留。")
         self.media_previews = QCheckBox("生成图片 / 视频预览")
         self.media_previews.setChecked(True)
         self.media_previews.setVisible(False)
@@ -1195,10 +1206,14 @@ class Window(QMainWindow):
         self.attachment_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self.attachment_list.setVisible(False)
         compose.addWidget(self.attachment_list)
-        self.attachment_hint = label("拖入图片、视频或文件，Ctrl+V 粘贴截图。视频以抽帧预览和元数据载入 Claude。", "muted", True)
+        # Shown only while there are attachments; how to add them is in the paperclip's tooltip.
+        self.attachment_hint = HintLabel(hide_when_empty=True)
+        self.attachment_hint.setObjectName("muted")
         compose.addWidget(self.attachment_hint)
         transfer_bar = QHBoxLayout()
-        self.upload_status = label("", "muted", True)
+        self.upload_status = HintLabel(hide_when_empty=True)
+        self.upload_status.setObjectName("muted")
+        self.upload_status.setWordWrap(True)
         transfer_bar.addWidget(self.upload_status, 1)
         self.cancel_upload_button = button("停止上传", self.stop_upload)
         self.cancel_upload_button.setEnabled(False)
@@ -1210,10 +1225,13 @@ class Window(QMainWindow):
         self.send_button = button("发送英文稿", self.send, glyph="send")
         self.send_button.setEnabled(False)
         self.both_button = button("翻译并发送", lambda: self.translate(True), True, glyph="send")
+        self.translate_button.setToolTip("只翻译，先检查英文稿（Ctrl+T）")
+        self.send_button.setToolTip("发送当前显示的英文稿")
+        self.both_button.setToolTip("翻译后直接发送（Ctrl+Enter）")
         for b in [self.translate_button, self.send_button, self.both_button]:
             actions.addWidget(b)
             self.controls.append(b)
-        actions.addStretch()
+        actions.addWidget(self.note, 1)
         self.enter = QCheckBox("载入后自动发送")
         self.enter.setChecked(self.config.get("auto_enter", True))
         self.enter.toggled.connect(self.enter_changed)
@@ -1252,7 +1270,7 @@ class Window(QMainWindow):
         self.terminal.setMinimumHeight(50)
         reply.addWidget(self.terminal, 1)
         self.controls += [self.refresh_button, self.enter, self.attachment_list]
-        self.statusBar().showMessage("Ctrl+Enter 翻译并发送    |    Ctrl+T 仅翻译")
+        self.statusBar().setSizeGripEnabled(False)
         self.shortcut_send = QShortcut(QKeySequence("Ctrl+Return"), self, activated=lambda: self.translate(True) if not self.busy else None)
         self.shortcut_translate = QShortcut(QKeySequence("Ctrl+T"), self, activated=lambda: self.translate(False) if not self.busy else None)
         self.voice_timer = QTimer(self)
@@ -1410,8 +1428,7 @@ class Window(QMainWindow):
             item.setSizeHint(row.sizeHint())
             self.attachment_list.setItemWidget(item, row)
         self.attachment_list.setVisible(bool(self.attachments))
-        self.attachment_hint.setText(f"{len(self.attachments)} 个附件 · {total/1024/1024:.2f} MB · 视频以抽帧预览载入，原件保存在 Ubuntu。" if self.attachments else
-                                     "拖入图片、视频或文件，Ctrl+V 粘贴截图。视频以抽帧预览和元数据载入 Claude。")
+        self.attachment_hint.setText(f"{len(self.attachments)} 个附件 · {total/1024/1024:.2f} MB" if self.attachments else "")
         if hasattr(self, "draft_timer"):
             self.draft_timer.start(500)
         self.refresh_draft_state()
@@ -1787,7 +1804,9 @@ class Window(QMainWindow):
             if failed:
                 failed(error)
             self.statusBar().showMessage(error)
-            if not quiet:
+            if not quiet and getattr(job, "hint", "") == "session_setup":
+                self.offer_session_setup(error)
+            elif not quiet:
                 QMessageBox.warning(self, "操作未完成", error)
             self.flush_pending_capture()
         job.signals.done.connect(success)
@@ -1799,6 +1818,28 @@ class Window(QMainWindow):
             return True
         QMessageBox.information(self, "尚未配置 Windows 主机", "请先在「设置 → Ubuntu / SSH」填写 Windows 主机的 SSH 别名并保存。")
         return False
+
+    def ask_session_setup(self, error):
+        """The message could not be delivered because Ubuntu has no session to receive it: offer the two ways out."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("消息尚未送达")
+        box.setText(error)
+        box.setInformativeText("没有发送任何内容，草稿和附件都已保留。可以进入一个已有的项目会话，"
+                               "或打开 Ubuntu 桌面完成选择，然后再点发送。")
+        projects = box.addButton("选择项目会话…", QMessageBox.ButtonRole.ActionRole)
+        desktop_page = box.addButton("打开 Ubuntu 桌面", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("知道了", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(projects)
+        box.exec()
+        return "projects" if box.clickedButton() is projects else "desktop" if box.clickedButton() is desktop_page else ""
+
+    def offer_session_setup(self, error):
+        choice = self.ask_session_setup(error)
+        if choice == "projects":
+            self.pick_project()
+        elif choice == "desktop":
+            self.open_desktop_web()
 
     def open_desktop_web(self, target="ubuntu"):
         if target == "windows" and not self.windows_host_ready():

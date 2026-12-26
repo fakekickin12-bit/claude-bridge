@@ -397,6 +397,7 @@ def dispatch(request):
         except desktop_remote.DesktopError as exc:
             error = RemoteError(str(exc))
             error.not_submitted = bool(getattr(exc, "not_submitted", False))
+            error.hint = getattr(exc, "hint", "")
             raise error from None
     if action == "setup":
         return setup()
@@ -469,4 +470,6 @@ if __name__ == "__main__":
     except Exception as exc:
         from desktop_remote import DesktopError
         message = str(exc) if isinstance(exc, (RemoteError, DesktopError)) else "远端配置或执行失败：" + type(exc).__name__
-        print(json.dumps({"ok": False, "error": message, "not_submitted": bool(getattr(exc, "not_submitted", False))}, ensure_ascii=False))
+        hint = getattr(exc, "hint", "")
+        print(json.dumps({"ok": False, "error": message, "not_submitted": bool(getattr(exc, "not_submitted", False)),
+                          **({"hint": hint} if isinstance(hint, str) and hint else {})}, ensure_ascii=False))

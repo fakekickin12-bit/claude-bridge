@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 THEMES = {"light": {"mode": "light", "accent": "#2466AE"}, "dark": {"mode": "dark", "accent": "#2466AE"}}
-LAYERS = (("0-background", "窗口底色"), ("1-cards", "卡片表面和阴影"), ("2-topbar", "菜单栏和标题栏"),
+LAYERS = (("0-background", "窗口底色"), ("1-cards", "卡片表面和阴影"), ("2-topbar", "菜单栏和状态标记"),
           ("3-content", "卡片里的文字、输入区和按钮，以及状态栏"))
 
 
@@ -82,10 +82,9 @@ def export(out, size=(1280, 860), font=None):
 
             cards = window.findChildren(desktop.Card)
             inside = [child for card in cards for child in card.findChildren(QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly)]
-            appbar = window.findChild(QWidget, "appbar")
             images = {"0-background": layer([], fill=desktop.PALETTE["window"]),
                       "1-cards": layer(cards, children=False),
-                      "2-topbar": layer([window.menuBar(), appbar]),
+                      "2-topbar": layer([window.menuBar()]),
                       "3-content": layer(inside + [window.statusBar()]),
                       "composite": window.grab().toImage()}
             folder = out / "desktop" / name

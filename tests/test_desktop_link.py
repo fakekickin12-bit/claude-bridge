@@ -211,3 +211,24 @@ def test_windows_installer_sends_the_helper_as_data_and_reads_a_plain_answer():
     for bad in ("", "-oProxyCommand=evil", "host name", None):
         with pytest.raises(BridgeError):
             WindowsHost({"host": bad})
+
+
+def test_ubuntu_helper_passes_on_why_a_page_cannot_receive_a_message(monkeypatch, capsys):
+    import desktop_remote
+
+    def refuse(request):
+        error = desktop_remote.DesktopError("Claude 客户端尚未就绪：Code 新会话还没有选择项目目录。")
+        error.hint = "session_setup"
+        raise error
+
+    monkeypatch.setattr(desktop_remote, "dispatch", refuse)
+    with pytest.raises(remote.RemoteError) as raised:
+        remote.dispatch({"action": "check_ready", "transport": "desktop"})
+    assert raised.value.hint == "session_setup" and raised.value.not_submitted is False
+    from core import SSH
+    with pytest.raises(BridgeError) as decoded:
+        SSH.decode_result(json.dumps({"ok": False, "error": "x", "hint": "session_setup"}), "", 0)
+    assert decoded.value.hint == "session_setup"
+    with pytest.raises(BridgeError) as plain:
+        SSH.decode_result(json.dumps({"ok": False, "error": "x", "hint": {"not": "text"}}), "", 0)
+    assert plain.value.hint == ""

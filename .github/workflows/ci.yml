@@ -44,6 +44,7 @@ jobs:
           python tests/desktop_windows_ui.py
           python tests/desktop_notify_ui.py
           python tests/desktop_theme_ui.py
+          python tests/desktop_send_setup_ui.py
       - name: Windows desktop helper under Windows PowerShell
         run: python tests/windows_helper_checks.py
       - name: Mobile UI

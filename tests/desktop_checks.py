@@ -159,6 +159,20 @@ with tempfile.TemporaryDirectory(prefix="bridge-new-code-check-") as directory:
         assert d.new_code_target(new_code_attrs, new_dock) is None
         footer.children.pop()
 
+        # When a Code page cannot receive a message, the reason names the missing step.
+        reason = lambda: d.code_setup_reason("/epitaxy", new_dock)
+        environment_selector.name = "Environment: Cloud"
+        assert "「Cloud」" in reason() and "This computer" in reason()
+        environment_selector.visible = False
+        assert "还没有选择运行环境" in reason()
+        environment_selector.visible, environment_selector.name = True, "Environment: This computer"
+        folder_selector.visible = False
+        assert "还没有选择项目目录" in reason() and "切换项目" in reason()
+        folder_selector.visible, folder_selector.name = True, "Folder: relative-project"
+        assert "「relative-project」" in reason() and "找不到" in reason()
+        folder_selector.name = "Folder: " + str(workspace)
+        assert "不是这台 Ubuntu 上的本机会话" in d.code_setup_reason("/epitaxy/remote_1", new_dock)
+
         for label in ["Approve", "Sign in again"]:
             approval = Node("section", children=[Node("push button", label)])
             new_dock.children.append(approval)
