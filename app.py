@@ -14,7 +14,7 @@ from PySide6.QtCore import QBuffer, QByteArray, QEvent, QObject, QPoint, QPointF
 from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QFont, QIcon, QImage, QImageReader, QKeySequence, QLinearGradient, QPainterPath, QPainter, QPalette, QPen, QPixmap, QShortcut
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+    QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
     QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QSplitter, QTabWidget, QToolButton,
     QVBoxLayout, QWidget, QStyle, QStyleOptionComboBox)
 
@@ -245,6 +245,177 @@ def line_icon(name, colour=None):
     return result
 
 
+def glass_kind(control):
+    """What a button is made of in a glass-style theme: accent glass, second-colour glass, or clear glass."""
+    if control.objectName() == "primary" or (control.isCheckable() and control.isChecked()):
+        return "accent"
+    return "second" if control.property("glass") == "secondary" else "clear"
+
+
+def glass_tone(kind):
+    """The colour and density (0-1) of the glass, and the colour of what is written on it."""
+    dark = PALETTE["mode"] == "dark"
+    if kind == "accent":
+        return QColor(PALETTE["accent"]), int(PALETTE["accent_glass"]) / 100, QColor(PALETTE["on_accent"])
+    if kind == "second":
+        return QColor(PALETTE["glass_second"]), int(PALETTE["second_glass"]) / 100, QColor(PALETTE["on_second"])
+    return QColor("#FFFFFF"), 0.14 if dark else 0.30, QColor(PALETTE["text"])
+
+
+def paint_glass_shadow(painter, box, kind, lowered=False):
+    """The shadow a glass pill casts on the pane under it: down and to the right, and coloured by the glass."""
+    colour, _density, _ink = glass_tone(kind)
+    red, green, blue = (int(value) for value in PALETTE["shadow"].split(","))
+    if kind != "clear":
+        # Light that passed through coloured glass: the shadow takes the colour of the glass.
+        red, green, blue = (round(colour.red() * 0.72 + red * 0.28), round(colour.green() * 0.72 + green * 0.28),
+                            round(colour.blue() * 0.72 + blue * 0.28))
+    height = box.height()
+    reach = 0.45 if lowered else 1.0
+    dx, dy = height * 0.26 * reach, height * 0.44 * reach
+    radius = height / 2
+    strength = float(PALETTE["shadow_strength"]) * (1.15 if kind != "clear" else 0.8)
+    painter.setPen(Qt.PenStyle.NoPen)
+    # Many thin layers, each a little smaller than the last, make one soft-edged shadow.
+    layers = 12
+    for index in range(layers):
+        spread = height * 0.34 * (1 - index / (layers - 1)) - height * 0.04
+        painter.setBrush(QColor(red, green, blue, min(255, round(7.5 * strength))))
+        painter.drawRoundedRect(box.adjusted(-spread + dx, -spread + dy, spread + dx, spread + dy),
+                                max(1.0, radius + spread), max(1.0, radius + spread))
+    # Glass gathers light: a brighter streak inside the shadow.
+    glow = QColor(colour).lighter(125) if kind != "clear" else QColor("#FFFFFF")
+    glow.setAlpha(13 if kind != "clear" else 16)
+    painter.setBrush(glow)
+    for grow in (0.0, 0.05, 0.10, 0.15, 0.20):
+        inset = height * (0.62 - grow)
+        streak = box.adjusted(inset + dx, height * (0.60 - grow) + dy, -inset + dx, -height * (0.28 - grow) + dy)
+        if streak.width() > 2 and streak.height() > 1:
+            painter.drawRoundedRect(streak, streak.height() / 2, streak.height() / 2)
+
+
+def paint_glass_pill(painter, box, kind, *, hover=False, down=False, enabled=True, focus=False):
+    """A pill of glass: see-through, denser toward its lower edge, with light along the rim and across the top."""
+    colour, density, _ink = glass_tone(kind)
+    if not enabled:
+        density *= 0.45
+    elif hover:
+        density = min(1.0, density + 0.08)
+    if down:
+        density = min(1.0, density + 0.10)
+    radius = box.height() / 2
+    shape = QPainterPath()
+    shape.addRoundedRect(box, radius, radius)
+
+    def tone(amount, lift=0.0):
+        mixed = QColor(round(colour.red() + (255 - colour.red()) * lift), round(colour.green() + (255 - colour.green()) * lift),
+                       round(colour.blue() + (255 - colour.blue()) * lift))
+        mixed.setAlphaF(max(0.0, min(1.0, amount)))
+        return mixed
+
+    body = QLinearGradient(box.topLeft(), box.bottomLeft())
+    body.setColorAt(0.0, tone(density * 0.86, 0.22))
+    body.setColorAt(0.5, tone(density, 0.06))
+    body.setColorAt(1.0, tone(min(1.0, density * 1.22)))
+    painter.fillPath(shape, body)
+    painter.save()
+    painter.setClipPath(shape)
+    # Light across the top of the glass.
+    shine = QRectF(box.left() + box.height() * 0.22, box.top() + 1.6, box.width() - box.height() * 0.44, box.height() * 0.40)
+    gloss = QLinearGradient(shine.topLeft(), shine.bottomLeft())
+    gloss.setColorAt(0, QColor(255, 255, 255, 150 if enabled else 70))
+    gloss.setColorAt(1, QColor(255, 255, 255, 0))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(gloss)
+    painter.drawRoundedRect(shine, shine.height() / 2, shine.height() / 2)
+    # Light bent up from the lower edge.
+    lower = QLinearGradient(box.left(), box.bottom() - box.height() * 0.30, box.left(), box.bottom())
+    lower.setColorAt(0, QColor(255, 255, 255, 0))
+    lower.setColorAt(1, QColor(255, 255, 255, 70 if enabled else 30))
+    painter.fillPath(shape, lower)
+    painter.restore()
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    # The thickness of the glass: a slightly darker line just inside the lower edge,
+    depth = QLinearGradient(box.topLeft(), box.bottomLeft())
+    depth.setColorAt(0.45, QColor(colour.red() // 3, colour.green() // 3, colour.blue() // 3, 0))
+    depth.setColorAt(1.0, QColor(colour.red() // 3, colour.green() // 3, colour.blue() // 3, 60 if kind != "clear" else 34))
+    painter.setPen(QPen(depth, 1.2))
+    painter.drawRoundedRect(box.adjusted(2.2, 2.2, -2.2, -2.2), radius - 2.2, radius - 2.2)
+    # and a bright rim that catches the light at the top left and the lower right.
+    rim = QLinearGradient(box.topLeft(), box.bottomRight())
+    rim.setColorAt(0, QColor(255, 255, 255, 250))
+    rim.setColorAt(0.55, QColor(255, 255, 255, 120))
+    rim.setColorAt(1, QColor(255, 255, 255, 225))
+    painter.setPen(QPen(rim, 1.5))
+    painter.drawRoundedRect(box.adjusted(0.75, 0.75, -0.75, -0.75), radius, radius)
+    if focus:
+        ring = QColor(PALETTE["focus"])
+        ring.setAlpha(210)
+        painter.setPen(QPen(ring, 1.6))
+        painter.drawRoundedRect(box.adjusted(2.6, 2.6, -2.6, -2.6), radius - 2.6, radius - 2.6)
+
+
+class GlassButtons(QObject):
+    """Draws the buttons of a glass-style theme as see-through glass, in place of their flat stylesheet look.
+
+    The shadow each button casts is painted by the pane it floats over (see Card), so this also tells
+    that pane to repaint when a button is pressed, shown, hidden, moved or switched.
+    """
+    RESHADOW = {QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.EnabledChange, QEvent.Type.Show,
+                QEvent.Type.Hide, QEvent.Type.Move, QEvent.Type.Resize}
+
+    def eventFilter(self, control, event):
+        kind = event.type()
+        if kind == QEvent.Type.Paint:
+            self.paint(control)
+            return True
+        if kind in self.RESHADOW:
+            parent = control.parentWidget()
+            while parent is not None and not isinstance(parent, Card):
+                parent = parent.parentWidget()
+            if parent is not None:
+                parent.update()
+        elif kind in (QEvent.Type.Enter, QEvent.Type.Leave):
+            control.update()
+        return False
+
+    def paint(self, control):
+        painter = QPainter(control)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        kind = glass_kind(control)
+        enabled = control.isEnabled()
+        box = QRectF(control.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        paint_glass_pill(painter, box, kind, hover=control.underMouse(), down=control.isDown(), enabled=enabled,
+                         focus=control.hasFocus() and control.focusPolicy() != Qt.FocusPolicy.NoFocus and bool(control.property("keyboardFocus")))
+        ink = glass_tone(kind)[2] if enabled else QColor(PALETTE["disabled_text"])
+        text = control.text() if not isinstance(control, QToolButton) or control.toolButtonStyle() != Qt.ToolButtonStyle.ToolButtonIconOnly else ""
+        font = control.font()
+        font.setBold(kind != "clear" or control.property("glass") == "plain")
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        icon = control.icon()
+        size = control.iconSize() if not icon.isNull() else QSize(0, 0)
+        gap = 6 if text and not icon.isNull() else 0
+        width = size.width() + gap + metrics.horizontalAdvance(text)
+        left = box.center().x() - width / 2 + (1 if control.isDown() else 0)
+        middle = box.center().y() + (1 if control.isDown() else 0)
+        if not icon.isNull():
+            icon.paint(painter, round(left), round(middle - size.height() / 2), size.width(), size.height(), Qt.AlignmentFlag.AlignCenter,
+                       QIcon.Mode.Normal if enabled else QIcon.Mode.Disabled)
+        if text:
+            area = QRectF(left + size.width() + gap, box.top(), metrics.horizontalAdvance(text) + 2, box.height())
+            area.moveTop(area.top() + (1 if control.isDown() else 0))
+            if kind != "clear" and enabled and ink.lightness() > 200:
+                # A white label on coloured glass gets a soft edge of the glass's own colour.
+                edge = QColor(glass_tone(kind)[0]).darker(170)
+                edge.setAlpha(150)
+                painter.setPen(edge)
+                painter.drawText(area.translated(0, 1), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+            painter.setPen(ink)
+            painter.drawText(area, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+        painter.end()
+
+
 class Card(QFrame):
     """A raised white surface on the window background: the middle layer of the interface.
 
@@ -315,6 +486,11 @@ class Card(QFrame):
                 shadow = QPainterPath()
                 shadow.addRoundedRect(box.adjusted(-spread + 5, -spread + 9, spread + 5, spread + 9), radius + spread, radius + spread)
                 painter.fillPath(shadow.subtracted(keep), QColor(red, green, blue, min(255, int(alpha * strength))))
+        # The glass buttons float above the pane: each casts its own shadow onto it.
+        for control in self.findChildren(QPushButton) + self.findChildren(QToolButton):
+            if control.isVisible() and control.property("glassPaint") and control.isEnabled():
+                paint_glass_shadow(painter, QRectF(control.mapTo(self, QPoint(0, 0)), control.size()), glass_kind(control),
+                                   lowered=control.isDown())
         painter.setClipping(False)
         # The edge of the slab: a bright outer rim, and the inner face of the glass a few pixels in.
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -1774,6 +1950,7 @@ class Window(QMainWindow):
         reply.addWidget(self.terminal, 1)
         self.controls += [self.refresh_button, self.enter, self.attachment_list]
         self.statusBar().setSizeGripEnabled(False)
+        self.glass_buttons = GlassButtons(self)
         self.tint_icons()
         self.apply_glass()
         self.shortcut_send = QShortcut(QKeySequence("Ctrl+Return"), self, activated=lambda: self.translate(True) if not self.busy else None)
@@ -1850,7 +2027,8 @@ class Window(QMainWindow):
             glyph = target.property("glyph")
             if glyph:
                 target.setIcon(line_icon(glyph, PALETTE["on_accent"] if target.objectName() == "primary" else
-                                         PALETTE["on_second"] if glass and target.property("glass") == "secondary" else None))
+                                         PALETTE["on_second"] if glass and target.property("glass") == "secondary" else
+                                         PALETTE["text"] if glass and not isinstance(target, QAction) else None))
 
     def apply_glass(self):
         """What a stylesheet cannot do for the glass style: room around the slabs and shadows under the pills."""
@@ -1861,23 +2039,24 @@ class Window(QMainWindow):
         self.attach_button.setProperty("glass", "round" if glass else None)
         self.attach_button.style().unpolish(self.attach_button)
         self.attach_button.style().polish(self.attach_button)
-        red, green, blue = (int(value) for value in PALETTE["shadow"].split(","))
+        for card in self.findChildren(Card):
+            # Room under the last row of each pane for the shadows of the buttons floating there.
+            if card.layout() is not None:
+                if card.property("baseBottom") is None:
+                    card.setProperty("baseBottom", card.layout().contentsMargins().bottom())
+                margins = card.layout().contentsMargins()
+                margins.setBottom(int(card.property("baseBottom")) + (14 if glass else 0))
+                card.layout().setContentsMargins(margins)
         for control in self.backdrop.findChildren(QPushButton) + self.backdrop.findChildren(QToolButton):
             if isinstance(control.parent(), QListWidget) or isinstance(control.parent().parent(), QListWidget):
                 continue
-            if not glass:
-                control.setGraphicsEffect(None)
-                continue
-            role = "primary" if control.objectName() == "primary" else control.property("glass")
-            large = role in ("primary", "secondary", "plain")
-            colour = (QColor(PALETTE["accent"]) if role == "primary" else QColor(PALETTE["glass_second"]) if role == "secondary"
-                      else QColor(red, green, blue))
-            colour.setAlpha(150 if role in ("primary", "secondary") else 80)
-            shadow = QGraphicsDropShadowEffect(control)
-            shadow.setBlurRadius(26 if large else 16)
-            shadow.setOffset(7 if large else 4, 11 if large else 6)
-            shadow.setColor(colour)
-            control.setGraphicsEffect(shadow)
+            # In a glass theme the buttons are drawn as see-through glass and their pane draws their shadows.
+            if glass and not control.property("glassPaint"):
+                control.installEventFilter(self.glass_buttons)
+            elif not glass and control.property("glassPaint"):
+                control.removeEventFilter(self.glass_buttons)
+            control.setProperty("glassPaint", glass)
+            control.update()
         self.backdrop.update()
 
     def save_layout(self):

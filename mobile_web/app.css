@@ -194,18 +194,30 @@ input[type=checkbox] { accent-color: var(--blue); width: 17px; height: 17px; mar
   -webkit-backdrop-filter: blur(14px) saturate(1.15); backdrop-filter: blur(14px) saturate(1.15); }
 :root[data-style="glass"] h2, :root[data-style="glass"] .field-label { color: var(--heading); }
 :root[data-style="glass"] button, :root[data-style="glass"] select, :root[data-style="glass"] .login-form input { border-radius: 999px; }
-:root[data-style="glass"] button.secondary, :root[data-style="glass"] .toggle-button:not([aria-pressed="true"]), :root[data-style="glass"] select, :root[data-style="glass"] .icon-button {
-  background: var(--pill, rgba(255, 255, 255, .93)); border-color: rgba(255, 255, 255, .9);
+/* Buttons are pills of glass you can see through: light along the rim and across the top, and a shadow cast down and
+   to the right that takes the colour of the glass. */
+:root[data-style="glass"] button.primary, :root[data-style="glass"] button.secondary, :root[data-style="glass"] .toggle-button, :root[data-style="glass"] .icon-button {
+  position: relative; overflow: hidden; -webkit-backdrop-filter: blur(5px); backdrop-filter: blur(5px); }
+:root[data-style="glass"] button.primary::before, :root[data-style="glass"] button.secondary::before, :root[data-style="glass"] .toggle-button::before, :root[data-style="glass"] .icon-button::before {
+  content: ""; position: absolute; left: 9%; right: 9%; top: 2px; height: 42%; border-radius: 999px; pointer-events: none;
+  background: linear-gradient(180deg, rgba(255, 255, 255, .6), rgba(255, 255, 255, 0)); }
+:root[data-style="glass"] button.secondary, :root[data-style="glass"] .toggle-button:not([aria-pressed="true"]), :root[data-style="glass"] .icon-button {
+  background: linear-gradient(180deg, rgba(255, 255, 255, .34), rgba(255, 255, 255, .22)); border: 1.5px solid rgba(255, 255, 255, .9);
+  box-shadow: 8px 13px 16px rgba(74, 64, 104, .26), inset 0 -3px 5px rgba(255, 255, 255, .3), inset 0 -1px 0 rgba(74, 64, 104, .12); }
+:root[data-style="glass"] select { background: var(--pill, rgba(255, 255, 255, .93)); border-color: rgba(255, 255, 255, .9);
   box-shadow: 4px 7px 14px rgba(74, 64, 104, .2); }
-:root[data-style="glass"] .toggle-button[aria-pressed="true"] { border-color: color-mix(in srgb, var(--blue) 70%, white);
-  background: linear-gradient(180deg, color-mix(in srgb, var(--blue) 70%, white), var(--blue));
-  box-shadow: 4px 7px 14px color-mix(in srgb, var(--blue) 45%, transparent); }
-:root[data-style="glass"] button.primary { border-color: color-mix(in srgb, var(--blue) 70%, white); font-weight: 700;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--blue) 70%, white), var(--blue));
-  box-shadow: 7px 11px 22px color-mix(in srgb, var(--blue) 55%, transparent), inset 0 1px 0 rgba(255, 255, 255, .45); }
-:root[data-style="glass"] #send-button { color: var(--on-second); border-color: color-mix(in srgb, var(--second) 70%, white); font-weight: 700;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--second) 70%, white), var(--second));
-  box-shadow: 7px 11px 22px color-mix(in srgb, var(--second) 55%, transparent), inset 0 1px 0 rgba(255, 255, 255, .45); }
+:root[data-style="glass"][data-theme="dark"] button.secondary, :root[data-style="glass"][data-theme="dark"] .toggle-button:not([aria-pressed="true"]), :root[data-style="glass"][data-theme="dark"] .icon-button {
+  background: linear-gradient(180deg, rgba(255, 255, 255, .16), rgba(255, 255, 255, .08)); border-color: rgba(255, 255, 255, .4);
+  box-shadow: 8px 13px 16px rgba(0, 0, 0, .4), inset 0 -3px 5px rgba(255, 255, 255, .12); }
+:root[data-style="glass"] button.primary, :root[data-style="glass"] .toggle-button[aria-pressed="true"] { font-weight: 700; border: 1.5px solid rgba(255, 255, 255, .85);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--blue) 46%, transparent), color-mix(in srgb, var(--blue) 66%, transparent));
+  text-shadow: 0 1px 1px color-mix(in srgb, var(--blue) 55%, #000);
+  box-shadow: 9px 15px 18px color-mix(in srgb, var(--blue) 50%, transparent), inset 0 -3px 5px rgba(255, 255, 255, .3), inset 0 -1px 0 color-mix(in srgb, var(--blue) 60%, #000); }
+:root[data-style="glass"] #send-button { color: var(--on-second); font-weight: 700; border: 1.5px solid rgba(255, 255, 255, .85);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--second) 62%, transparent), color-mix(in srgb, var(--second) 82%, transparent));
+  text-shadow: 0 1px 1px color-mix(in srgb, var(--second) 55%, #000);
+  box-shadow: 9px 15px 18px color-mix(in srgb, var(--second) 50%, transparent), inset 0 -3px 5px rgba(255, 255, 255, .3), inset 0 -1px 0 color-mix(in srgb, var(--second) 60%, #000); }
+:root[data-style="glass"] button:active:enabled { transform: translate(2px, 3px); }
 :root[data-style="glass"] button:disabled { box-shadow: none; opacity: .55; }
 :root[data-style="glass"] textarea { background: rgba(255, 255, 255, .36); border: 2px solid rgba(255, 255, 255, .85); border-radius: 20px;
   box-shadow: 5px 9px 18px rgba(74, 64, 104, .14); }

@@ -90,6 +90,18 @@ DARK = {"window": "#0F1722", "surface": "#18222F", "inset": "#111A25", "border":
         "attention_bg": "#4A3A0E", "attention_text": "#FFD978", "shadow": "0,0,0", "shadow_strength": "2.2"}
 
 
+def glass_body(colour, behind):
+    """How dense a see-through pill of this colour has to be for its label, and the label's colour.
+
+    The pill is as clear as it can be while a white label still stands out; a colour too light for
+    white at any density gets a dark label instead.
+    """
+    for density in (50, 56, 62, 68, 74, 80):
+        if contrast("#FFFFFF", mix(behind, colour, density / 100)) >= 2.3:
+            return density, "#FFFFFF"
+    return 50, "#17202E"
+
+
 def palette(value=None, pack=None):
     """All colours of the interface for one saved theme.
 
@@ -161,6 +173,11 @@ def palette(value=None, pack=None):
                 on_second="#FFFFFF" if contrast("#FFFFFF", second) >= 3 else "#10202F",
                 glass_wash=str(wash), accent_light=mix(accent, "#FFFFFF", 0.30))
     if glass:
+        # The action pills are coloured glass you can see through.
+        accent_density, on_accent = glass_body(accent, surface)
+        second_density, on_second = glass_body(second, surface)
+        base.update(on_accent=on_accent, on_second=on_second, accent_glass=str(accent_density), second_glass=str(second_density))
+
         def alpha(colour, amount):
             red, green, blue = rgb(colour)
             return f"rgba({red}, {green}, {blue}, {amount})"

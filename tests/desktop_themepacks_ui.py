@@ -257,18 +257,47 @@ def main():
             assert "check.svg" in application.styleSheet(), "The tick of checked boxes comes from the pack"
             # Raised pills: the accent, the second colour and a white pill, each with its own shadow; room around the slabs.
             assert window.send_button.property("glass") == "secondary" and window.translate_button.property("glass") == "plain"
-            shadows = {name: getattr(window, name).graphicsEffect().color() for name in ("both_button", "send_button", "translate_button")}
-            assert shadows["both_button"].name().upper() == desktop.PALETTE["accent"] and shadows["send_button"].name().upper() == "#22A391"
-            assert shadows["translate_button"].name() not in (shadows["both_button"].name(), shadows["send_button"].name())
-            assert window.copy_english_button.graphicsEffect() is not None and window.attach_button.width() == window.attach_button.height() == 32
+            for control in (window.both_button, window.send_button, window.translate_button, window.copy_english_button, window.attach_button):
+                assert control.property("glassPaint") is True and control.graphicsEffect() is None
+            assert [desktop.glass_kind(control) for control in (window.both_button, window.send_button, window.translate_button)] == \
+                ["accent", "second", "clear"]
+            assert window.attach_button.width() == window.attach_button.height() == 32
             assert window.backdrop.layout().contentsMargins().right() == 38
             assert window.both_button.height() >= 40 and window.both_button.height() == window.send_button.height()
+            window.english.setPlainText("Synthetic English text.")
+            window.refresh_draft_state()
             application.processEvents()
+            assert window.send_button.isEnabled()
             pill = window.grab().toImage()
-            centre = lambda control: pill.pixelColor(control.mapTo(window, desktop.QPoint(control.width() - 14, control.height() // 2)))
-            assert centre(window.both_button).blue() > 200 and centre(window.both_button).green() < 140, "A purple pill"
-            assert centre(window.send_button).green() > centre(window.send_button).red() + 60, "A teal pill"
-            assert centre(window.translate_button).lightness() > 235, "A white pill"
+            at = lambda control, x, y: pill.pixelColor(control.mapTo(window, desktop.QPoint(x, y)))
+            centre = lambda control: at(control, control.width() - 14, control.height() // 2)
+            purple, teal, clear_pill = centre(window.both_button), centre(window.send_button), centre(window.translate_button)
+            accent = QColor(desktop.PALETTE["accent"])
+            # See-through glass: the colour of the glass mixed with what is behind it, not a solid fill.
+            assert purple.blue() > 200 and purple.blue() > purple.green() + 40 and purple.green() > accent.green() + 25, "Purple glass"
+            assert teal.green() > teal.red() + 45 and teal.red() > 0x22 + 25, "Teal glass"
+            assert clear_pill.lightness() > 215 and abs(clear_pill.red() - clear_pill.blue()) < 25, "Clear glass"
+            assert int(desktop.PALETTE["accent_glass"]) <= 62 and int(desktop.PALETTE["second_glass"]) <= 80
+            # Each floating button casts a shadow down and to the right onto the pane, coloured by its glass.
+            def under(control):
+                return at(control, control.width() - 22, control.height() + 9)
+            beside = at(window.both_button, window.both_button.width() + 60, window.both_button.height() + 9)
+            cast = under(window.both_button)
+            assert cast.lightness() < beside.lightness() - 8 and cast.blue() - cast.green() > beside.blue() - beside.green() + 8, "A purple shadow"
+            assert under(window.send_button).green() - under(window.send_button).red() > beside.green() - beside.red() + 8, "A teal shadow"
+            assert under(window.translate_button).lightness() < beside.lightness() - 4, "A soft grey shadow under clear glass"
+            left = at(window.translate_button, -8, window.translate_button.height() // 2)
+            assert left.lightness() > under(window.translate_button).lightness() + 4, "The shadow falls below and to the right, not to the left"
+            # Pressing a button lowers it: the shadow shortens.
+            window.both_button.setDown(True)
+            application.processEvents()
+            pressed = window.grab().toImage().pixelColor(window.both_button.mapTo(window, desktop.QPoint(
+                window.both_button.width() - 22, window.both_button.height() + 15)))
+            raised = at(window.both_button, window.both_button.width() - 22, window.both_button.height() + 15)
+            window.both_button.setDown(False)
+            assert pressed.lightness() > raised.lightness(), "Shorter shadow while pressed"
+            # A checked switch turns into accent glass.
+            assert desktop.glass_kind(window.reply_translate) == ("accent" if window.reply_translate.isChecked() else "clear")
             reply = pill.pixelColor(window.terminal.mapTo(window, desktop.QPoint(window.terminal.width() - 40, window.terminal.height() - 30)))
             first = pill.pixelColor(window.terminal.mapTo(window, desktop.QPoint(40, 12)))
             assert first.red() > first.blue() and reply.green() > reply.red(), "The reply is a pane of pink-to-teal glass"
@@ -306,7 +335,7 @@ def main():
             window.dark_action.trigger()
             assert desktop.PACK is None and desktop.PALETTE["mode"] == "dark" and window.config["theme"]["pack"] == ""
             assert desktop.PALETTE["style"] == "flat" and "QWidget#backdrop" not in application.styleSheet()
-            assert window.both_button.graphicsEffect() is None and window.attach_button.width() == 30
+            assert not window.both_button.property("glassPaint") and window.attach_button.width() == 30
             assert window.backdrop.layout().contentsMargins().right() == 14
             assert "基础主题" in window.statusBar().currentMessage()
             window.dark_action.trigger()

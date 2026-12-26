@@ -197,7 +197,8 @@ for (const stored of ["not json", JSON.stringify({mode: "neon", accent: "red; ba
   assert.equal(glassy.properties.size, 0);
   assert.equal(box.attributes.get("aria-label"), "主题色");
   assert.match(css, /:root\[data-style="glass"\] \.connection-strip[^{]*\{[^}]*backdrop-filter: blur/);
-  assert.match(css, /:root\[data-style="glass"\] button\.primary \{[^}]*linear-gradient/);
+  assert.match(css, /:root\[data-style="glass"\] button\.primary, :root\[data-style="glass"\] \.toggle-button\[aria-pressed="true"\] \{[^}]*color-mix\(in srgb, var\(--blue\) 46%, transparent\)/);
+  assert.match(css, /:root\[data-style="glass"\] button\.primary::before[^{]*\{[^}]*linear-gradient/);
   assert.match(css, /:root\[data-style="glass"\] #send-button \{[^}]*var\(--second\)/);
   assert.match(css, /:root\[data-style="glass"\] \.reply-body \{[^}]*var\(--glow-1\)/);
 

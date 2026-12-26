@@ -66,7 +66,11 @@ def test_glass_style_takes_any_colour_inside_the_glass_and_keeps_everything_read
     assert "QWidget#backdrop QPushButton#primary" in sheet and 'QPushButton[glass="secondary"]' in sheet
     # The look of the reference: a purple and a teal pill with white labels, white pills, clear wells, a pane of coloured glass.
     assert own["accent"] == "#7357F0" and own["on_accent"] == "#FFFFFF" and own["glass_second"] == "#22A391" and own["on_second"] == "#FFFFFF"
-    assert theme.contrast("#FFFFFF", own["glass_second"]) >= 3 and theme.contrast("#FFFFFF", own["accent"]) >= 4.5
+    # The pills are see-through: only as dense as a white label needs, never a solid fill.
+    assert (own["accent_glass"], own["second_glass"]) == ("56", "74")
+    for colour, density in ((own["accent"], 56), (own["glass_second"], 74)):
+        assert theme.contrast("#FFFFFF", theme.mix(own["surface"], colour, density / 100)) >= 2.3
+    assert theme.glass_body("#FFE27A", "#F0EBE5") == (50, "#17202E"), "A colour too light for white gets a dark label"
     assert own["pill"] == "rgba(255, 255, 255, 236)" and own["well"].startswith("rgba(255, 255, 255,")
     assert own["terminal_fill"].startswith("qlineargradient(") and own["terminal_fill"].count("rgba(") == 3
     for colour in pack["glass"]["glow"]:
