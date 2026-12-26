@@ -1,25 +1,28 @@
 {
   "name": "液态玻璃",
-  "description": "磨砂玻璃卡片、圆角胶囊按钮和柔和的渐变光；玻璃里面的颜色可以自选。",
+  "description": "透明的厚玻璃面板、带投影的紫色和青色胶囊按钮、白色胶囊控件和彩色玻璃回复区；玻璃里面的颜色可以自选。",
   "mode": "light",
-  "accent": "#6C5CE7",
+  "accent": "#7357F0",
   "style": "glass",
   "glass": {
     "tint": "#FFFFFF",
-    "second": "#3CCFC0",
-    "opacity": 55
+    "second": "#22A391",
+    "opacity": 22,
+    "glow": [
+      "#F7B9CC",
+      "#B7A6F6",
+      "#8FE1D8"
+    ]
   },
   "colors": {
-    "window": "#EFE9F3",
-    "heading": "#2B2350",
-    "text": "#231F3A",
-    "muted": "#5E5878",
-    "menubar": "#FBF9FE",
+    "window": "#ECE5DE",
+    "heading": "#1B1A22",
+    "text": "#22212B",
+    "muted": "#6B6874",
+    "menubar": "#F5F0EB",
     "menu": "#FFFFFF",
-    "statusbar": "#EAE4F2",
-    "terminal_bg": "#2A2550",
-    "terminal_text": "#F1EEFF",
-    "tab": "#E6DFF1"
+    "statusbar": "#E9E2DB",
+    "tab": "#E6DFD9"
   },
   "background": "background.svg",
   "app_icon": "app-icon.svg",
@@ -40,5 +43,6 @@
       2093.0,
       0.2
     ]
-  ]
+  ],
+  "check_icon": "check.svg"
 }

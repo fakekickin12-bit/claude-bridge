@@ -38,7 +38,7 @@ def settings(value):
             "pack": pack if isinstance(pack, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", pack) else "",
             "background": value.get("background") if value.get("background") in BACKGROUNDS else "theme",
             "background_file": file if isinstance(file, str) and re.fullmatch(r"custom-[0-9a-f]{12}\.(jpg|png)", file) else "",
-            "card_opacity": (min(100, max(40, int(opacity))) if isinstance(opacity, (int, float)) and not isinstance(opacity, bool)
+            "card_opacity": (min(100, max(10, int(opacity))) if isinstance(opacity, (int, float)) and not isinstance(opacity, bool)
                              else DEFAULT_CARD_OPACITY),
             # The user's own colour inside the glass of a glass-style theme; empty means the theme's.
             "glass_tint": tint.upper() if isinstance(tint, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", tint) else ""}
@@ -127,6 +127,13 @@ def palette(value=None, pack=None):
                     border_strong=mix(surface, "#FFFFFF" if dark else "#000000", 0.32 if dark else 0.14),
                     disabled_bg=mix(surface, "#808080", 0.12), disabled_text=mix(surface, "#FFFFFF" if dark else "#000000", 0.38))
         theme = {**theme, "mode": "dark" if dark else "light"}
+        # The reply area is a pane of coloured glass: the theme's glow colours, deepened for a dark glass colour.
+        glow = [mix(colour, "#0E1020", 0.68) if dark else colour for colour in pack["glass"]["glow"]]
+        base["terminal_bg"] = glow[1]
+        base["terminal_text"] = "#F5F2FF" if dark else "#1F1B3D"
+        for colour in glow:
+            base["terminal_text"] = readable(base["terminal_text"], colour, 7)
+        base.update(shadow="0,0,0" if dark else "74,64,104", shadow_strength="1.6" if dark else "1")
     if pack:
         # Text has to stay readable on whatever surface a pack chooses.
         for key, minimum in (("text", 7), ("heading", 4.5), ("muted", 4.5)):
@@ -147,23 +154,33 @@ def palette(value=None, pack=None):
         # The alert chip stays amber in every theme: it means "a reply is waiting".
         chip_bg="#FFD24A", chip_text="#17355A")
     base["inset_fill"], base["terminal_fill"] = base["inset"], base["terminal_bg"]
+    second = pack["glass"]["second"] if glass else accent
     base.update(style="glass" if glass else "flat",
                 glass_tint=(theme["glass_tint"] or pack["glass"]["tint"]) if glass else surface,
-                glass_second=pack["glass"]["second"] if glass else accent,
-                glass_wash=str(wash), accent_light=mix(accent, "#FFFFFF", 0.32))
+                glass_second=second, second_light=mix(second, "#FFFFFF", 0.30),
+                on_second="#FFFFFF" if contrast("#FFFFFF", second) >= 3 else "#10202F",
+                glass_wash=str(wash), accent_light=mix(accent, "#FFFFFF", 0.30))
+    if glass:
+        def alpha(colour, amount):
+            red, green, blue = rgb(colour)
+            return f"rgba({red}, {green}, {blue}, {amount})"
+        # Raised white pills on a light glass, slightly lifted pills on a dark one; wells are clearer glass.
+        pill = "#FFFFFF" if not dark else mix(surface, "#FFFFFF", 0.16)
+        base.update(pill=alpha(pill, 236), pill_hover=alpha(mix(pill, accent, 0.10), 245), pill_off=alpha(pill, 120),
+                    rim=alpha("#FFFFFF", 215 if not dark else 70), well=alpha("#FFFFFF" if not dark else "#000000", 92 if not dark else 70),
+                    well_focus=alpha("#FFFFFF" if not dark else "#000000", 150 if not dark else 110),
+                    accent_off=alpha(accent, 120), second_off=alpha(second, 120),
+                    terminal_fill="qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 %s, stop:0.5 %s, stop:1 %s)"
+                                  % tuple(alpha(colour, 232) for colour in glow))
     return base
 
 
 def see_through(colours, opacity):
     """The same palette with the input areas let through to a background image by `opacity` percent."""
-    if opacity >= 100:
-        return colours
-    def alpha(colour, percent):
-        red, green, blue = rgb(colour)
-        return f"rgba({red}, {green}, {blue}, {round(255 * min(100, percent) / 100)})"
-    return {**colours, "inset_fill": alpha(colours["inset"], opacity),
-            # The reply area stays the most solid part: it holds the longest text.
-            "terminal_fill": alpha(colours["terminal_bg"], opacity + 30) if colours.get("style") == "glass" else colours["terminal_bg"]}
+    if opacity >= 100 or colours.get("style") == "glass":
+        return colours   # Glass themes bring their own see-through wells.
+    red, green, blue = rgb(colours["inset"])
+    return {**colours, "inset_fill": f"rgba({red}, {green}, {blue}, {round(255 * opacity / 100)})"}
 
 
 QSS = Template("""
@@ -232,24 +249,42 @@ QHeaderView::section { background: $tab; color: $text; border: 0; padding: 6px; 
 """)
 
 
-# The glass style, for the main window only: pill buttons, gradients and see-through wells.
+# The glass style, for the main window only: raised pills with coloured gradients, clear glass wells
+# with a bright rim, and the reply as a pane of coloured glass. Shadows are added by the window itself.
 GLASS_QSS = Template("""
-QWidget#backdrop QPushButton { background: $control; border: 1px solid $border; border-radius: 17px;
-    padding: 8px 18px; min-height: 18px; }
-QWidget#backdrop QPushButton:hover { background: $accent_soft; border-color: $focus; }
+QWidget#backdrop QLabel#section { font-size: 17px; font-weight: 700; color: $heading; }
+QWidget#backdrop QPushButton { background: $pill; color: $text; border: 1px solid $rim; border-radius: 16px;
+    padding: 7px 16px; min-height: 18px; font-weight: 600; }
+QWidget#backdrop QPushButton:hover { background: $pill_hover; border-color: $rim; }
 QWidget#backdrop QPushButton:pressed { background: $accent_wash; }
+QWidget#backdrop QPushButton:disabled { color: $disabled_text; background: $pill_off; border-color: $rim; }
+QWidget#backdrop QPushButton[glass="plain"], QWidget#backdrop QPushButton[glass="secondary"], QWidget#backdrop QPushButton#primary {
+    border-radius: 20px; padding: 9px 24px; min-height: 22px; font-weight: 700; }
 QWidget#backdrop QPushButton#primary { color: $on_accent; border: 1px solid $accent_light;
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 $accent_light, stop:1 $accent); }
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 $accent_light, stop:1 $accent); }
 QWidget#backdrop QPushButton#primary:hover {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 $accent, stop:1 $glass_second); }
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 $accent_light, stop:1 $accent_hover); }
+QWidget#backdrop QPushButton#primary:disabled { color: $on_accent; background: $accent_off; border-color: $rim; }
+QWidget#backdrop QPushButton[glass="secondary"] { color: $on_second; border: 1px solid $second_light;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 $second_light, stop:1 $glass_second); }
+QWidget#backdrop QPushButton[glass="secondary"]:hover {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 $glass_second, stop:1 $glass_second); }
+QWidget#backdrop QPushButton[glass="secondary"]:disabled { color: $on_second; background: $second_off; border-color: $rim; }
 QWidget#backdrop QPushButton#replyTranslate:checked { color: $on_accent; border: 1px solid $accent_light;
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 $accent_light, stop:1 $accent); }
-QWidget#backdrop QPushButton:disabled { color: $disabled_text; background: $disabled_bg; border-color: $border; }
-QWidget#backdrop QPlainTextEdit { background: $inset_fill; border: 1px solid $border; border-radius: 16px; }
-QWidget#backdrop QPlainTextEdit:focus { background: $inset; border: 1px solid $focus; }
-QWidget#backdrop QPlainTextEdit#terminal { background: $terminal_fill; border: 1px solid $border; }
-QWidget#backdrop QComboBox { background: $control; border: 1px solid $border; border-radius: 17px; padding: 7px 14px; }
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 $accent_light, stop:1 $accent); }
+QWidget#backdrop QToolButton { background: $pill; color: $text; border: 1px solid $rim; border-radius: 13px; padding: 4px 10px; }
+QWidget#backdrop QToolButton:hover { background: $pill_hover; }
+QWidget#backdrop QToolButton[glass="round"] { border-radius: 16px; padding: 0; }
+QWidget#backdrop QToolButton:disabled { color: $disabled_text; background: $pill_off; }
+QWidget#backdrop QPlainTextEdit { background: $well; border: 2px solid $rim; border-radius: 20px; padding: 14px; }
+QWidget#backdrop QPlainTextEdit:focus { background: $well_focus; border: 2px solid $focus; }
+QWidget#backdrop QPlainTextEdit#terminal { background: $terminal_fill; color: $terminal_text; border: 2px solid $rim; border-radius: 24px; }
+QWidget#backdrop QComboBox { background: $pill; border: 1px solid $rim; border-radius: 17px; padding: 7px 14px; }
 QWidget#backdrop QComboBox#modelSelector::drop-down { background: transparent; border-left: 0; }
+QWidget#backdrop QCheckBox::indicator { width: 16px; height: 16px; border-radius: 5px; border: 1px solid $border_strong; background: $pill; }
+QWidget#backdrop QCheckBox::indicator:checked { background: $accent; border: 1px solid $accent; }
+QMenuBar { border-bottom: 0; }
+QLabel#badge { background: $pill; border: 1px solid $rim; }
 """)
 
 

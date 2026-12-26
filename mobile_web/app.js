@@ -169,6 +169,10 @@
     return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
   }
 
+  function hexColour(value) {
+    return typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : "";
+  }
+
   // A theme pack as the PC described it, reduced to values that are safe to put into the page's style.
   function cleanPack(value) {
     if (!value || typeof value !== "object" || typeof value.id !== "string" || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(value.id)) return null;
@@ -185,8 +189,10 @@
     const strength = Number(value.glass?.opacity);
     return {id: value.id, name: typeof value.name === "string" ? value.name.slice(0, 40) : value.id, mode: value.mode === "dark" ? "dark" : "light",
       variables, icons, chime, background: value.background === true, style: value.style === "glass" ? "glass" : "flat",
-      glass: {tint: typeof value.glass?.tint === "string" && /^#[0-9a-f]{6}$/i.test(value.glass.tint) ? value.glass.tint.toLowerCase() : "#ffffff",
-        opacity: Number.isFinite(strength) && strength >= 30 && strength <= 95 ? Math.round(strength) : 55},
+      glass: {tint: hexColour(value.glass?.tint) || "#ffffff", second: hexColour(value.glass?.second) || "#22a391",
+        glow: Array.isArray(value.glass?.glow) && value.glass.glow.length === 3 && value.glass.glow.every(hexColour)
+          ? value.glass.glow.map(hexColour) : ["#f7b9cc", "#b7a6f6", "#8fe1d8"],
+        opacity: Number.isFinite(strength) && strength >= 10 && strength <= 95 ? Math.round(strength) : 22},
       revision: typeof value.revision === "string" && /^[0-9a-f]{1,32}$/.test(value.revision) ? value.revision : "0"};
   }
 
@@ -252,6 +258,10 @@
         root.dataset.style = "glass";
         set("--glass", tint);
         set("--glass-strength", `${pack.glass.opacity}%`);
+        set("--second", pack.glass.second);
+        // White on the second colour only where it can be read; otherwise dark.
+        set("--on-second", 1.05 / (luminanceOf(pack.glass.second) + 0.05) >= 3 ? "#ffffff" : "#10202f");
+        pack.glass.glow.forEach((colour, index) => set(`--glow-${index + 1}`, colour));
         if (flipped) set("--glass-back", "color-mix(in srgb, var(--canvas) 60%, transparent)");
       }
       if (pack.background) {

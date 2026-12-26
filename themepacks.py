@@ -15,8 +15,10 @@ in <data>/themes/ and can be added or replaced without updating the program.
       chime         optional notes [[frequency_hz, seconds], ...] for the new-reply sound
       sound         optional .wav file for the new-reply sound (used instead of chime)
       style         optional "glass": frosted see-through cards, pill buttons and gradients
-      glass         optional, for the glass style: {"tint": "#RRGGBB", "second": "#RRGGBB", "opacity": 30-95};
-                    the user can replace the tint (the colour inside the glass) in the settings
+      glass         optional, for the glass style: {"tint": "#RRGGBB", "second": "#RRGGBB", "opacity": 10-95,
+                    "glow": ["#RRGGBB", "#RRGGBB", "#RRGGBB"]}; the user can replace the tint (the colour
+                    inside the glass) in the settings; second is the secondary button, glow the reply pane
+      check_icon    optional .svg tick for checked boxes in the glass style
 """
 from __future__ import annotations
 
@@ -124,8 +126,11 @@ def load(folder, *, builtin=False):
         if key in glass and not (isinstance(glass[key], str) and COLOUR.fullmatch(glass[key])):
             raise PackError(f"主题包「{identifier}」的玻璃颜色 {key} 需要是 #RRGGBB 颜色。")
     strength = glass.get("opacity", 55)
-    if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not 30 <= strength <= 95:
-        raise PackError(f"主题包「{identifier}」的玻璃不透明度需要在 30 到 95 之间。")
+    if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not 10 <= strength <= 95:
+        raise PackError(f"主题包「{identifier}」的玻璃不透明度需要在 10 到 95 之间。")
+    glow = glass.get("glow", ["#F7B9CC", "#B7A6F6", "#8FE1D8"])
+    if not isinstance(glow, list) or len(glow) != 3 or any(not isinstance(colour, str) or not COLOUR.fullmatch(colour) for colour in glow):
+        raise PackError(f"主题包「{identifier}」的玻璃光泽 glow 需要是三个 #RRGGBB 颜色。")
     return {"id": identifier, "name": name.strip(), "description": description[:200],
             "mode": "dark" if value.get("mode") == "dark" else "light", "accent": accent.upper(), "colors": colours,
             "background": member(folder, value.get("background"), IMAGES), "icons": icons,
@@ -133,7 +138,8 @@ def load(folder, *, builtin=False):
             "chime": chime, "folder": folder, "builtin": builtin,
             "style": "glass" if value.get("style") == "glass" else "flat",
             "glass": {"tint": glass.get("tint", "#FFFFFF").upper(), "second": glass.get("second", accent).upper(),
-                      "opacity": int(strength)}}
+                      "opacity": int(strength), "glow": [colour.upper() for colour in glow]},
+            "check_icon": member(folder, value.get("check_icon"), {".svg"})}
 
 
 def discover(data_dir=None):
@@ -220,4 +226,4 @@ def public(pack):
     return {"id": pack["id"], "name": pack["name"], "mode": pack["mode"], "accent": pack["accent"], "colors": dict(pack["colors"]),
             "icons": {name: value for name, (kind, value) in pack["icons"].items() if kind == "path"},
             "background": pack["background"] is not None, "revision": stamp.hexdigest()[:16],
-            "style": pack["style"], "glass": dict(pack["glass"])}
+            "style": pack["style"], "glass": {**pack["glass"], "glow": list(pack["glass"]["glow"])}}

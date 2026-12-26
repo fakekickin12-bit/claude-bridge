@@ -50,22 +50,32 @@ def test_shipped_packs_load_and_keep_every_text_readable(tmp_path):
         theme.qss(colours)
     assert theme.palette(None, packs["agent"])["window"] == "#0A1117"
     assert theme.settings({"pack": "../x", "background": "odd", "background_file": "../../x.png", "card_opacity": 5}) == {
-        **theme.defaults(), "card_opacity": 40}
+        **theme.defaults(), "card_opacity": 10}
     assert theme.settings({"pack": "agent", "background": "custom", "background_file": "custom-0123456789ab.jpg", "card_opacity": 70})["pack"] == "agent"
     assert "rgba(" in theme.see_through(theme.palette(), 80)["inset_fill"] and theme.see_through(theme.palette(), 100) == theme.palette()
 
 
 def test_glass_style_takes_any_colour_inside_the_glass_and_keeps_everything_readable(tmp_path):
     pack = themepacks.discover(tmp_path)[0]["liquid-glass"]
-    assert pack["style"] == "glass" and pack["glass"] == {"tint": "#FFFFFF", "second": "#3CCFC0", "opacity": 55}
+    assert pack["style"] == "glass" and pack["glass"] == {"tint": "#FFFFFF", "second": "#22A391", "opacity": 22, "glow": ["#F7B9CC", "#B7A6F6", "#8FE1D8"]}
+    assert pack["check_icon"].name == "check.svg"
     assert themepacks.discover(tmp_path)[0]["agent"]["style"] == "flat"
-    own = theme.palette({"pack": "liquid-glass", "card_opacity": 55}, pack)
+    own = theme.palette({"pack": "liquid-glass", "card_opacity": 22}, pack)
     assert own["style"] == "glass" and own["glass_tint"] == "#FFFFFF" and own["mode"] == "light" and own["glass_wash"] == "0"
-    assert "QWidget#backdrop QPushButton#primary" in theme.qss(own) and "qlineargradient" in theme.qss(own)
+    sheet = theme.qss(own)
+    assert "QWidget#backdrop QPushButton#primary" in sheet and 'QPushButton[glass="secondary"]' in sheet
+    # The look of the reference: a purple and a teal pill with white labels, white pills, clear wells, a pane of coloured glass.
+    assert own["accent"] == "#7357F0" and own["on_accent"] == "#FFFFFF" and own["glass_second"] == "#22A391" and own["on_second"] == "#FFFFFF"
+    assert theme.contrast("#FFFFFF", own["glass_second"]) >= 3 and theme.contrast("#FFFFFF", own["accent"]) >= 4.5
+    assert own["pill"] == "rgba(255, 255, 255, 236)" and own["well"].startswith("rgba(255, 255, 255,")
+    assert own["terminal_fill"].startswith("qlineargradient(") and own["terminal_fill"].count("rgba(") == 3
+    for colour in pack["glass"]["glow"]:
+        assert theme.contrast(own["terminal_text"], colour) >= 7, "The reply stays easy to read on every part of the coloured glass"
+    assert theme.see_through(own, 22) == own, "Glass themes bring their own see-through wells"
     assert "QWidget#backdrop" not in theme.qss(theme.palette()) and theme.palette()["style"] == "flat"
     # Any colour may go inside the glass, at any strength the slider allows.
     for tint in ("#FFFFFF", "#FF9EC4", "#FFD24A", "#3CCFC0", "#808080", "#7C6CF2", "#B3261E", "#14224A", "#000000"):
-        for strength in (40, 55, 80, 100):
+        for strength in (10, 22, 55, 80, 100):
             colours = theme.palette({"pack": "liquid-glass", "card_opacity": strength, "glass_tint": tint}, pack)
             assert colours["glass_tint"] == tint
             # A colour in the middle cannot give more than about 4.6:1 with any text; lighter and darker ones give 7:1.
@@ -77,15 +87,15 @@ def test_glass_style_takes_any_colour_inside_the_glass_and_keeps_everything_read
             # Menus and dialogs follow the side the glass colour is on, so their text stays readable too.
             assert theme.contrast(colours["text"], colours["menu"]) >= 4.5 and theme.contrast(colours["text"], colours["window"]) >= 4.5, (tint, strength)
             theme.qss(theme.see_through(colours, strength))
-    dark = theme.palette({"pack": "liquid-glass", "card_opacity": 55, "glass_tint": "#14224A"}, pack)
+    dark = theme.palette({"pack": "liquid-glass", "card_opacity": 22, "glass_tint": "#14224A"}, pack)
     assert dark["mode"] == "dark" and dark["glass_wash"] == "153" and theme.luminance(dark["text"]) > 0.6
+    for stop in ("#F7B9CC", "#B7A6F6", "#8FE1D8"):
+        assert theme.contrast(dark["terminal_text"], theme.mix(stop, "#0E1020", 0.68)) >= 7, "Deepened for dark glass"
     assert theme.settings({"glass_tint": "#ff9ec4"})["glass_tint"] == "#FF9EC4"
     for bad in ("red", "#12345", "url(x)", 5, None):
         assert theme.settings({"glass_tint": bad})["glass_tint"] == ""
     # The phone gets the theme's own see-through amount when nothing was chosen.
-    assert theme.palette(None, pack)["surface"] == theme.palette({"card_opacity": 55}, pack)["surface"]
-    see = theme.see_through(own, 55)
-    assert see["inset_fill"].startswith("rgba(") and see["terminal_fill"].startswith("rgba(") and see["terminal_fill"].endswith(", 217)")
+    assert theme.palette(None, pack)["surface"] == theme.palette({"card_opacity": 22}, pack)["surface"]
 
 
 def test_a_pack_is_separate_content_that_can_be_added_replaced_and_overrides_a_shipped_one(tmp_path):
@@ -110,6 +120,7 @@ def test_a_pack_is_separate_content_that_can_be_added_replaced_and_overrides_a_s
     ({"background": "notes.txt"}, "不支持"), ({"chime": [[20, 0.1]]}, "chime"), ({"chime": [[440, 9]]}, "chime"),
     ({"sound": "song.mp3"}, "不支持"), ({"app_icon": "icon.png"}, "不支持"),
     ({"style": "glass", "glass": {"tint": "blue"}}, "玻璃颜色"), ({"style": "glass", "glass": {"opacity": 5}}, "玻璃不透明度"),
+    ({"style": "glass", "glass": {"glow": ["#FFFFFF", "red", "#000000"]}}, "glow"), ({"check_icon": "tick.png"}, "不支持"),
 ])
 def test_a_damaged_pack_is_reported_and_never_stops_the_others(tmp_path, manifest, message):
     make_pack(themepacks.user_folder(tmp_path) / "broken", **manifest)
@@ -240,7 +251,7 @@ def test_phone_lists_packs_and_serves_only_their_background_to_paired_devices(tm
         listed = client.get("/api/themes").json()["themes"]
         assert {item["id"] for item in listed} == {"agent", "anime", "christmas", "spring-festival", "liquid-glass", "ocean"}
         glass = next(item for item in listed if item["id"] == "liquid-glass")
-        assert glass["style"] == "glass" and glass["glass"] == {"tint": "#FFFFFF", "second": "#3CCFC0", "opacity": 55}
+        assert glass["style"] == "glass" and glass["glass"] == {"tint": "#FFFFFF", "second": "#22A391", "opacity": 22, "glow": ["#F7B9CC", "#B7A6F6", "#8FE1D8"]}
         assert next(item for item in listed if item["id"] == "agent")["style"] == "flat"
         ocean = next(item for item in listed if item["id"] == "ocean")
         assert ocean["icons"] == {"send": "M2 2h20v20H2Z"} and ocean["chime"] == [[440.0, 0.1]] and ocean["background"] is False

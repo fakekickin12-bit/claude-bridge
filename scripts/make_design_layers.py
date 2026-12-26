@@ -56,7 +56,7 @@ def export(out, size=(1280, 860), font=None):
             for timer in (window.timer, window.delivery_timer, window.layout_timer, window.draft_timer):
                 timer.stop()
             if font:
-                application.setStyleSheet(theme.qss(desktop.PALETTE).replace("'Microsoft YaHei UI'", f"'{font}'"))
+                application.setStyleSheet(application.styleSheet().replace("'Microsoft YaHei UI'", f"'{font}'"))
             window.resize(*size)
             window.source.setPlainText("检查这个项目的启动报错，保留现有功能，修复后说明修改和验证结果。")
             window.english.setPlainText("Check this project's startup error, keep the existing features, and after fixing it "

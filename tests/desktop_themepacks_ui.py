@@ -248,12 +248,30 @@ def main():
             # --- Liquid glass: frosted cards, pill buttons, and any colour inside the glass --------------------------
             def pick_glass(dialog):
                 dialog.theme_pack.setCurrentIndex(dialog.theme_pack.findData("liquid-glass"))
-                assert dialog.card_opacity.value() == 55, "Starts from the see-through amount the theme was drawn for"
+                assert dialog.card_opacity.value() == 22, "Starts from the see-through amount the theme was drawn for"
                 assert dialog.glass_pick.isEnabled() and "主题自带" in dialog.glass_note.text()
             settings(window, "appearance", pick_glass)
             card = window.findChildren(desktop.Card)[0]
-            assert desktop.PALETTE["style"] == "glass" and desktop.CARD_ALPHA == round(255 * 0.55) and window.backdrop.has_image()
+            assert desktop.PALETTE["style"] == "glass" and desktop.CARD_ALPHA == round(255 * 0.22) and window.backdrop.has_image()
             assert "QWidget#backdrop QPushButton#primary" in application.styleSheet()
+            assert "check.svg" in application.styleSheet(), "The tick of checked boxes comes from the pack"
+            # Raised pills: the accent, the second colour and a white pill, each with its own shadow; room around the slabs.
+            assert window.send_button.property("glass") == "secondary" and window.translate_button.property("glass") == "plain"
+            shadows = {name: getattr(window, name).graphicsEffect().color() for name in ("both_button", "send_button", "translate_button")}
+            assert shadows["both_button"].name().upper() == desktop.PALETTE["accent"] and shadows["send_button"].name().upper() == "#22A391"
+            assert shadows["translate_button"].name() not in (shadows["both_button"].name(), shadows["send_button"].name())
+            assert window.copy_english_button.graphicsEffect() is not None and window.attach_button.width() == window.attach_button.height() == 32
+            assert window.backdrop.layout().contentsMargins().right() == 38
+            assert window.both_button.height() >= 40 and window.both_button.height() == window.send_button.height()
+            application.processEvents()
+            pill = window.grab().toImage()
+            centre = lambda control: pill.pixelColor(control.mapTo(window, desktop.QPoint(control.width() - 14, control.height() // 2)))
+            assert centre(window.both_button).blue() > 200 and centre(window.both_button).green() < 140, "A purple pill"
+            assert centre(window.send_button).green() > centre(window.send_button).red() + 60, "A teal pill"
+            assert centre(window.translate_button).lightness() > 235, "A white pill"
+            reply = pill.pixelColor(window.terminal.mapTo(window, desktop.QPoint(window.terminal.width() - 40, window.terminal.height() - 30)))
+            first = pill.pixelColor(window.terminal.mapTo(window, desktop.QPoint(40, 12)))
+            assert first.red() > first.blue() and reply.green() > reply.red(), "The reply is a pane of pink-to-teal glass"
             frame = window.grab().toImage()
             inside = card.mapTo(window, desktop.QPoint(card.width() // 2, 14))
             clear = frame.pixelColor(inside)
@@ -288,6 +306,8 @@ def main():
             window.dark_action.trigger()
             assert desktop.PACK is None and desktop.PALETTE["mode"] == "dark" and window.config["theme"]["pack"] == ""
             assert desktop.PALETTE["style"] == "flat" and "QWidget#backdrop" not in application.styleSheet()
+            assert window.both_button.graphicsEffect() is None and window.attach_button.width() == 30
+            assert window.backdrop.layout().contentsMargins().right() == 14
             assert "基础主题" in window.statusBar().currentMessage()
             window.dark_action.trigger()
             assert desktop.PALETTE["mode"] == "light"

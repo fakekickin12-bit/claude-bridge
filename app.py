@@ -14,7 +14,7 @@ from PySide6.QtCore import QBuffer, QByteArray, QEvent, QObject, QPoint, QPointF
 from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QFont, QIcon, QImage, QImageReader, QKeySequence, QLinearGradient, QPainterPath, QPainter, QPalette, QPen, QPixmap, QShortcut
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+    QFileDialog, QFormLayout, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
     QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QSplitter, QTabWidget, QToolButton,
     QVBoxLayout, QWidget, QStyle, QStyleOptionComboBox)
 
@@ -219,7 +219,11 @@ def use_theme(colours):
     for role in (roles.Text, roles.WindowText, roles.ButtonText):
         native.setColor(QPalette.ColorGroup.Disabled, role, QColor(colours["disabled_text"]))
     application.setPalette(native)
-    application.setStyleSheet(theme.qss(colours))
+    sheet = theme.qss(colours)
+    if colours.get("style") == "glass" and PACK and PACK.get("check_icon"):
+        # The tick of a checked box comes from the theme pack.
+        sheet += 'QWidget#backdrop QCheckBox::indicator:checked { image: url("%s"); }\n' % PACK["check_icon"].as_posix().replace('"', "")
+    application.setStyleSheet(sheet)
 
 
 def line_icon(name, colour=None):
@@ -248,6 +252,7 @@ class Card(QFrame):
     would redraw every editor inside the card through an off-screen image.
     """
     EDGE = 6
+    GLASS_CORNER = 30
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -259,15 +264,13 @@ class Card(QFrame):
         painter.setPen(Qt.PenStyle.NoPen)
         area = QRectF(self.rect()).adjusted(self.EDGE, self.EDGE - 2, -self.EDGE, -self.EDGE)
         red, green, blue = (int(value) for value in PALETTE["shadow"].split(","))
-        glass = PALETTE.get("style") == "glass"
-        corner = 22 if glass else 12
-        for spread, alpha in ((6, 5), (4, 8), (2, 12), (1, 16)):
-            painter.setBrush(QColor(red, green, blue, min(255, int(alpha * float(PALETTE["shadow_strength"])))))
-            painter.drawRoundedRect(area.adjusted(-spread, -spread + 2, spread, spread + 2), corner + spread, corner + spread)
-        if glass:
-            self.paint_glass(painter, area, corner)
+        if PALETTE.get("style") == "glass":
+            self.paint_glass(painter, area, self.GLASS_CORNER)   # Its shadow is painted on the wall by the backdrop.
             painter.end()
             return
+        for spread, alpha in ((6, 5), (4, 8), (2, 12), (1, 16)):
+            painter.setBrush(QColor(red, green, blue, min(255, int(alpha * float(PALETTE["shadow_strength"])))))
+            painter.drawRoundedRect(area.adjusted(-spread, -spread + 2, spread, spread + 2), 12 + spread, 12 + spread)
         painter.setPen(QPen(QColor(PALETTE["border"]), 1))
         surface = QColor(PALETTE["surface"])
         surface.setAlpha(CARD_ALPHA)
@@ -276,7 +279,7 @@ class Card(QFrame):
         painter.end()
 
     def paint_glass(self, painter, area, corner):
-        """A pane of frosted glass: the blurred background, the glass colour, a sheen and a bright rim."""
+        """A thick slab of clear glass: the softened background, the glass colour, light on the edges."""
         shape = QPainterPath()
         shape.addRoundedRect(area, corner, corner)
         painter.setClipPath(shape)
@@ -292,25 +295,56 @@ class Card(QFrame):
         tint = QColor(PALETTE["glass_tint"])
         tint.setAlpha(CARD_ALPHA)
         painter.fillPath(shape, tint)
-        # Light falls from the top left; the far corner picks up the theme's second colour.
+        # Light falls from the top left and fades across the pane.
         sheen = QLinearGradient(area.topLeft(), area.bottomRight())
-        second = QColor(PALETTE["glass_second"])
-        for position, colour, alpha in ((0.0, QColor("#FFFFFF"), 70), (0.4, QColor("#FFFFFF"), 0), (1.0, second, 38)):
-            colour.setAlpha(alpha)
-            sheen.setColorAt(position, colour)
+        for position, alpha in ((0.0, 80), (0.35, 12), (1.0, 0)):
+            sheen.setColorAt(position, QColor(255, 255, 255, alpha))
         painter.fillPath(shape, sheen)
+        # The wells and the reply pane rest on the glass and cast a soft shadow down and to the right.
+        red, green, blue = (int(value) for value in PALETTE["shadow"].split(","))
+        strength = float(PALETTE["shadow_strength"])
+        painter.setPen(Qt.PenStyle.NoPen)
+        for well in self.findChildren(QPlainTextEdit):
+            if not well.isVisible():
+                continue
+            box = QRectF(well.mapTo(self, QPoint(0, 0)), well.size())
+            radius = 24 if well.objectName() == "terminal" else 20
+            keep = QPainterPath()
+            keep.addRoundedRect(box, radius, radius)
+            for spread, alpha in ((12, 5), (8, 8), (4, 11), (1, 14)):
+                shadow = QPainterPath()
+                shadow.addRoundedRect(box.adjusted(-spread + 5, -spread + 9, spread + 5, spread + 9), radius + spread, radius + spread)
+                painter.fillPath(shadow.subtracted(keep), QColor(red, green, blue, min(255, int(alpha * strength))))
         painter.setClipping(False)
-        rim = QLinearGradient(area.topLeft(), area.bottomLeft())
-        rim.setColorAt(0, QColor(255, 255, 255, 235))
-        rim.setColorAt(1, QColor(255, 255, 255, 95))
-        painter.setPen(QPen(rim, 1.5))
+        # The edge of the slab: a bright outer rim, and the inner face of the glass a few pixels in.
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(area.adjusted(0.75, 0.75, -0.75, -0.75), corner, corner)
+        rim = QLinearGradient(area.topLeft(), area.bottomRight())
+        rim.setColorAt(0, QColor(255, 255, 255, 250))
+        rim.setColorAt(0.5, QColor(255, 255, 255, 150))
+        rim.setColorAt(1, QColor(255, 255, 255, 225))
+        painter.setPen(QPen(rim, 2.2))
+        painter.drawRoundedRect(area.adjusted(1.1, 1.1, -1.1, -1.1), corner, corner)
+        inner = QLinearGradient(area.topLeft(), area.bottomRight())
+        inner.setColorAt(0, QColor(255, 255, 255, 110))
+        inner.setColorAt(0.6, QColor(255, 255, 255, 30))
+        inner.setColorAt(1, QColor(red, green, blue, 40))
+        painter.setPen(QPen(inner, 1.2))
+        painter.drawRoundedRect(area.adjusted(6, 6, -6, -6), corner - 5, corner - 5)
+
+    def notify_backdrop(self):
+        if PALETTE.get("style") == "glass":
+            self.update()   # The glass shows the part of the background that is now behind it,
+            backdrop = getattr(self.window(), "backdrop", None)
+            if backdrop is not None:
+                backdrop.update()   # and its shadow on the wall moves with it.
 
     def moveEvent(self, event):
         super().moveEvent(event)
-        if PALETTE.get("style") == "glass":
-            self.update()   # The glass shows the part of the background that is now behind it.
+        self.notify_backdrop()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.notify_backdrop()
 
 
 class Backdrop(QWidget):
@@ -343,17 +377,37 @@ class Backdrop(QWidget):
         self.fit()
         if self.frost.size() != self.fitted.size():
             size = self.fitted.size()
-            small = self.fitted.scaled(max(1, size.width() // 24), max(1, size.height() // 24),
+            small = self.fitted.scaled(max(1, size.width() // 10), max(1, size.height() // 10),
                                        Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
             self.frost = small.scaled(size, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
             self.frost.setDevicePixelRatio(self.fitted.devicePixelRatio())
         return self.frost
 
     def paintEvent(self, event):
-        if not self.has_image() or self.width() < 1 or self.height() < 1:
+        if self.width() < 1 or self.height() < 1 or not (self.has_image() or PALETTE.get("style") == "glass"):
             return
-        self.fit()
-        QPainter(self).drawPixmap(0, 0, self.fitted)
+        painter = QPainter(self)
+        if self.has_image():
+            self.fit()
+            painter.drawPixmap(0, 0, self.fitted)
+        if PALETTE.get("style") == "glass":
+            self.paint_slab_shadows(painter)
+        painter.end()
+
+    def paint_slab_shadows(self, painter):
+        """The glass slabs stand off the wall: each casts a wide soft shadow down and to the right."""
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        red, green, blue = (int(value) for value in PALETTE["shadow"].split(","))
+        strength = float(PALETTE["shadow_strength"])
+        for card in self.findChildren(Card):
+            if not card.isVisible():
+                continue
+            area = QRectF(card.mapTo(self, QPoint(0, 0)), card.size()).adjusted(card.EDGE, card.EDGE - 2, -card.EDGE, -card.EDGE)
+            for spread, alpha in ((26, 3), (20, 5), (14, 8), (8, 11), (3, 13)):
+                painter.setBrush(QColor(red, green, blue, min(255, int(alpha * strength))))
+                painter.drawRoundedRect(area.adjusted(-spread + 13, -spread + 20, spread + 13, spread + 20),
+                                        card.GLASS_CORNER + spread, card.GLASS_CORNER + spread)
 
     def fit(self):
         ratio = self.devicePixelRatioF()
@@ -680,7 +734,7 @@ class Settings(QDialog):
         look_form.addRow("", self.background_note)
         self.card_opacity = QSlider(Qt.Orientation.Horizontal)
         self.card_opacity.setAccessibleName("卡片不透明度")
-        self.card_opacity.setRange(40, 100)
+        self.card_opacity.setRange(10, 100)
         self.card_opacity.setValue(saved_theme["card_opacity"])
         self.card_opacity_label = label("", "muted")
         self.card_opacity.valueChanged.connect(lambda value: self.card_opacity_label.setText(f"{value}%"))
@@ -1671,6 +1725,9 @@ class Window(QMainWindow):
         self.send_button = button("发送英文稿", self.send, glyph="send")
         self.send_button.setEnabled(False)
         self.both_button = button("翻译并发送", lambda: self.translate(True), True, glyph="send")
+        # What each action is in a glass-style theme: a white pill, the second colour, the accent.
+        self.translate_button.setProperty("glass", "plain")
+        self.send_button.setProperty("glass", "secondary")
         self.translate_button.setToolTip("只翻译，先检查英文稿（Ctrl+T）")
         self.send_button.setToolTip("发送当前显示的英文稿")
         self.both_button.setToolTip("翻译后直接发送（Ctrl+Enter）")
@@ -1717,6 +1774,8 @@ class Window(QMainWindow):
         reply.addWidget(self.terminal, 1)
         self.controls += [self.refresh_button, self.enter, self.attachment_list]
         self.statusBar().setSizeGripEnabled(False)
+        self.tint_icons()
+        self.apply_glass()
         self.shortcut_send = QShortcut(QKeySequence("Ctrl+Return"), self, activated=lambda: self.translate(True) if not self.busy else None)
         self.shortcut_translate = QShortcut(QKeySequence("Ctrl+T"), self, activated=lambda: self.translate(False) if not self.busy else None)
         self.voice_timer = QTimer(self)
@@ -1774,10 +1833,7 @@ class Window(QMainWindow):
         with QSignalBlocker(self.reply_sound):
             self.reply_sound.setChecked(bool(self.config.get("reply_sound", True)))
         self.dark_action.setChecked(PALETTE["mode"] == "dark")
-        for target in self.findChildren(QPushButton) + self.findChildren(QToolButton) + self.menuBar().findChildren(QAction):
-            glyph = target.property("glyph")
-            if glyph:
-                target.setIcon(line_icon(glyph, PALETTE["on_accent"] if target.objectName() == "primary" else None))
+        self.tint_icons()
         self.draft_icon, self.sent_icon = line_icon("file-text"), line_icon("send")
         for action in self.draft_actions:
             action.setIcon(self.draft_icon)
@@ -1785,6 +1841,44 @@ class Window(QMainWindow):
             action.setIcon(self.sent_icon)
         for card in self.findChildren(Card):
             card.update()
+        self.apply_glass()
+
+    def tint_icons(self):
+        """Every button and menu icon in the colour that suits what it sits on."""
+        glass = PALETTE.get("style") == "glass"
+        for target in self.findChildren(QPushButton) + self.findChildren(QToolButton) + self.menuBar().findChildren(QAction):
+            glyph = target.property("glyph")
+            if glyph:
+                target.setIcon(line_icon(glyph, PALETTE["on_accent"] if target.objectName() == "primary" else
+                                         PALETTE["on_second"] if glass and target.property("glass") == "secondary" else None))
+
+    def apply_glass(self):
+        """What a stylesheet cannot do for the glass style: room around the slabs and shadows under the pills."""
+        glass = PALETTE.get("style") == "glass"
+        self.backdrop.layout().setContentsMargins(*((24, 14, 38, 32) if glass else (14, 8, 14, 6)))
+        # The paperclip becomes a round glass button.
+        self.attach_button.setFixedSize(*((32, 32) if glass else (30, 28)))
+        self.attach_button.setProperty("glass", "round" if glass else None)
+        self.attach_button.style().unpolish(self.attach_button)
+        self.attach_button.style().polish(self.attach_button)
+        red, green, blue = (int(value) for value in PALETTE["shadow"].split(","))
+        for control in self.backdrop.findChildren(QPushButton) + self.backdrop.findChildren(QToolButton):
+            if isinstance(control.parent(), QListWidget) or isinstance(control.parent().parent(), QListWidget):
+                continue
+            if not glass:
+                control.setGraphicsEffect(None)
+                continue
+            role = "primary" if control.objectName() == "primary" else control.property("glass")
+            large = role in ("primary", "secondary", "plain")
+            colour = (QColor(PALETTE["accent"]) if role == "primary" else QColor(PALETTE["glass_second"]) if role == "secondary"
+                      else QColor(red, green, blue))
+            colour.setAlpha(150 if role in ("primary", "secondary") else 80)
+            shadow = QGraphicsDropShadowEffect(control)
+            shadow.setBlurRadius(26 if large else 16)
+            shadow.setOffset(7 if large else 4, 11 if large else 6)
+            shadow.setColor(colour)
+            control.setGraphicsEffect(shadow)
+        self.backdrop.update()
 
     def save_layout(self):
         self.config["pane_sizes"] = self.body_splitter.sizes()

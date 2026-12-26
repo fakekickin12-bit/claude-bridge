@@ -163,14 +163,17 @@ for (const stored of ["not json", JSON.stringify({mode: "neon", accent: "red; ba
 
   // A glass-style pack: frosted panels, and the colour box chooses the colour inside the glass.
   const glassPack = {id: "liquid-glass", name: "液态玻璃", mode: "light", background: true, revision: "1", style: "glass",
-    glass: {tint: "#FFFFFF", opacity: 55}, variables: {"--canvas": "#EFE9F3", "--blue": "#6C5CE7", "--ink": "#231F3A", "--white": "#F8F5FA"}};
+    glass: {tint: "#FFFFFF", second: "#22A391", opacity: 22, glow: ["#F7B9CC", "#B7A6F6", "#8FE1D8"]}, variables: {"--canvas": "#EFE9F3", "--blue": "#6C5CE7", "--ink": "#231F3A", "--white": "#F8F5FA"}};
   const glassy = browser(new Map(), [glassPack]);
   await settle();
   glassy.set("theme-mode", "pack:liquid-glass");
   const box = glassy.elements.get("theme-accent");
   assert.equal(glassy.root.dataset.style, "glass");
   assert.equal(glassy.properties.get("--glass"), "#ffffff");
-  assert.equal(glassy.properties.get("--glass-strength"), "55%");
+  assert.equal(glassy.properties.get("--glass-strength"), "22%");
+  assert.equal(glassy.properties.get("--second"), "#22a391");
+  assert.equal(glassy.properties.get("--on-second"), "#ffffff");
+  assert.deepEqual(["--glow-1", "--glow-2", "--glow-3"].map(name => glassy.properties.get(name)), ["#f7b9cc", "#b7a6f6", "#8fe1d8"]);
   assert.equal(glassy.properties.get("--ink"), "#231F3A");
   assert.equal(box.disabled, false, "The colour box stays usable for the glass colour");
   assert.equal(box.value, "#ffffff");
@@ -195,6 +198,8 @@ for (const stored of ["not json", JSON.stringify({mode: "neon", accent: "red; ba
   assert.equal(box.attributes.get("aria-label"), "主题色");
   assert.match(css, /:root\[data-style="glass"\] \.connection-strip[^{]*\{[^}]*backdrop-filter: blur/);
   assert.match(css, /:root\[data-style="glass"\] button\.primary \{[^}]*linear-gradient/);
+  assert.match(css, /:root\[data-style="glass"\] #send-button \{[^}]*var\(--second\)/);
+  assert.match(css, /:root\[data-style="glass"\] \.reply-body \{[^}]*var\(--glow-1\)/);
 
   // A pack that was removed on the PC falls back to the basic look.
   const removed = browser(remembered, []);

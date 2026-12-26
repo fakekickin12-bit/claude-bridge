@@ -122,8 +122,9 @@ input[type=checkbox] { accent-color: var(--blue); width: 17px; height: 17px; mar
 .spinner { width: 15px; height: 15px; border: 2px solid #bacfe3; border-top-color: var(--blue); border-radius: 50%; display: inline-block; animation: spin .8s linear infinite; flex-shrink: 0; margin-top: 3px; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .reply-panel { grid-column: 1; min-width: 0; border-top: 3px solid #d0deec; padding-top: 13px; }
-.panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; }
-.reply-actions { display: flex; align-items: center; gap: 5px; }
+.panel-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; min-height: 44px; }
+.panel-heading h2, .reply-actions button { white-space: nowrap; }
+.reply-actions { display: flex; align-items: center; gap: 5px; margin-left: auto; }
 .toggle-button { border-color: var(--line); background: var(--white); padding-inline: 12px; font-size: 13px; }
 .toggle-button[aria-pressed=true] { background: var(--blue); color: var(--on-accent); border-color: var(--blue); }
 .reply-status { min-height: 21px; margin: 3px 0 6px; }
@@ -180,22 +181,44 @@ input[type=checkbox] { accent-color: var(--blue); width: 17px; height: 17px; mar
 :root[data-theme="dark"] .project-navigation, :root[data-theme="dark"] .reply-panel { border-color: var(--line); }
 :root[data-backdrop] body { background-image: var(--backdrop); background-size: cover; background-position: center; background-attachment: fixed; }
 :root[data-backdrop] .connection-strip, :root[data-backdrop] .compose-panel, :root[data-backdrop] .reply-panel, :root[data-backdrop] .history-panel { background: color-mix(in srgb, var(--white) 90%, transparent); }
-/* Glass-style theme packs: frosted see-through panels, pill buttons and gradients. --glass is the colour inside the glass. */
+/* Glass-style theme packs: clear slabs of glass with a bright rim and an offset shadow, raised pills, and the reply
+   as a pane of coloured glass. --glass is the colour inside the glass, --second the second button colour. */
 :root[data-style="glass"] .connection-strip, :root[data-style="glass"] .compose-panel, :root[data-style="glass"] .reply-panel, :root[data-style="glass"] .history-panel {
   background: color-mix(in srgb, var(--glass) var(--glass-strength), var(--glass-back, transparent));
-  -webkit-backdrop-filter: blur(22px) saturate(1.4); backdrop-filter: blur(22px) saturate(1.4);
-  border: 1px solid rgba(255, 255, 255, .7); border-radius: 22px;
-  box-shadow: 0 18px 40px rgba(60, 50, 110, .16), inset 0 1px 0 rgba(255, 255, 255, .75); }
+  -webkit-backdrop-filter: blur(14px) saturate(1.15); backdrop-filter: blur(14px) saturate(1.15);
+  border: 2px solid rgba(255, 255, 255, .9); border-radius: 30px;
+  box-shadow: 13px 20px 34px rgba(74, 64, 104, .22), inset 0 0 0 5px rgba(255, 255, 255, .14), inset 3px 3px 10px rgba(255, 255, 255, .5); }
+:root[data-style="glass"] .reply-panel { border-top-width: 2px; padding-top: 18px; }
 :root[data-style="glass"] .app-header, :root[data-style="glass"] .mobile-menu-bar, :root[data-style="glass"] .mobile-tabs {
-  background: color-mix(in srgb, var(--glass) var(--glass-strength), var(--glass-back, transparent));
-  -webkit-backdrop-filter: blur(22px) saturate(1.4); backdrop-filter: blur(22px) saturate(1.4); }
+  background: color-mix(in srgb, var(--glass) max(var(--glass-strength), 45%), var(--glass-back, transparent));
+  -webkit-backdrop-filter: blur(14px) saturate(1.15); backdrop-filter: blur(14px) saturate(1.15); }
+:root[data-style="glass"] h2, :root[data-style="glass"] .field-label { color: var(--heading); }
 :root[data-style="glass"] button, :root[data-style="glass"] select, :root[data-style="glass"] .login-form input { border-radius: 999px; }
-:root[data-style="glass"] button.primary { border-color: transparent;
-  background: linear-gradient(135deg, color-mix(in srgb, var(--blue) 68%, white), var(--blue));
-  box-shadow: 0 8px 18px color-mix(in srgb, var(--blue) 35%, transparent); }
-:root[data-style="glass"] button.secondary, :root[data-style="glass"] .toggle-button, :root[data-style="glass"] select, :root[data-style="glass"] textarea {
-  background: color-mix(in srgb, var(--white) 60%, transparent); border-color: rgba(255, 255, 255, .75); }
-:root[data-style="glass"] textarea { border-radius: 16px; }
+:root[data-style="glass"] button.secondary, :root[data-style="glass"] .toggle-button:not([aria-pressed="true"]), :root[data-style="glass"] select, :root[data-style="glass"] .icon-button {
+  background: var(--pill, rgba(255, 255, 255, .93)); border-color: rgba(255, 255, 255, .9);
+  box-shadow: 4px 7px 14px rgba(74, 64, 104, .2); }
+:root[data-style="glass"] .toggle-button[aria-pressed="true"] { border-color: color-mix(in srgb, var(--blue) 70%, white);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--blue) 70%, white), var(--blue));
+  box-shadow: 4px 7px 14px color-mix(in srgb, var(--blue) 45%, transparent); }
+:root[data-style="glass"] button.primary { border-color: color-mix(in srgb, var(--blue) 70%, white); font-weight: 700;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--blue) 70%, white), var(--blue));
+  box-shadow: 7px 11px 22px color-mix(in srgb, var(--blue) 55%, transparent), inset 0 1px 0 rgba(255, 255, 255, .45); }
+:root[data-style="glass"] #send-button { color: var(--on-second); border-color: color-mix(in srgb, var(--second) 70%, white); font-weight: 700;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--second) 70%, white), var(--second));
+  box-shadow: 7px 11px 22px color-mix(in srgb, var(--second) 55%, transparent), inset 0 1px 0 rgba(255, 255, 255, .45); }
+:root[data-style="glass"] button:disabled { box-shadow: none; opacity: .55; }
+:root[data-style="glass"] textarea { background: rgba(255, 255, 255, .36); border: 2px solid rgba(255, 255, 255, .85); border-radius: 20px;
+  box-shadow: 5px 9px 18px rgba(74, 64, 104, .14); }
+:root[data-style="glass"] textarea:focus { background: rgba(255, 255, 255, .6); }
+:root[data-style="glass"][data-theme="dark"] { --pill: color-mix(in srgb, var(--white) 80%, white 12%); }
+:root[data-style="glass"][data-theme="dark"] textarea { background: rgba(0, 0, 0, .28); border-color: rgba(255, 255, 255, .28); }
+:root[data-style="glass"] .reply-body { color: #1f1b3d; border: 2px solid rgba(255, 255, 255, .85); border-radius: 24px;
+  background: linear-gradient(135deg, var(--glow-1), var(--glow-2) 50%, var(--glow-3));
+  box-shadow: 6px 10px 22px rgba(74, 64, 104, .2); }
+:root[data-style="glass"] .reply-empty { color: #4a4566; }
+:root[data-style="glass"][data-theme="dark"] .reply-body { color: #f5f2ff;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--glow-1) 32%, #0e1020), color-mix(in srgb, var(--glow-2) 32%, #0e1020) 50%, color-mix(in srgb, var(--glow-3) 32%, #0e1020)); }
+:root[data-style="glass"][data-theme="dark"] .reply-empty { color: #c9c4e6; }
 .theme-field { grid-column: 1; grid-row: 2; align-self: start; padding-top: 9px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .theme-field select { width: auto; height: 38px; font-size: 13px; }
 .theme-field input[type=color] { width: 44px; height: 38px; padding: 3px; border: 1px solid var(--line); border-radius: 6px; background: var(--white); cursor: pointer; }
