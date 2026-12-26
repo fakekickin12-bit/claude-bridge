@@ -86,7 +86,7 @@ assert.equal(page.storage.has(themeKey), false);
 page.set("theme-mode", "dark");
 assert.equal(page.root.dataset.theme, "dark");
 assert.equal(page.bar.attributes.get("content"), "#0f1722");
-assert.deepEqual(page.saved(), {mode: "dark", accent: "#286db7", pack: ""});
+assert.deepEqual(page.saved(), {mode: "dark", accent: "#286db7", pack: "", glass: ""});
 
 // A custom theme colour: a light one gets dark button text, a dark one white.
 page.set("theme-accent", "#ffd24a", "input");
@@ -95,7 +95,7 @@ assert.equal(page.properties.get("--on-accent"), "#10202f");
 assert.equal(page.root.dataset.accent, "custom");
 page.set("theme-accent", "#6a4fc4");
 assert.equal(page.properties.get("--on-accent"), "#ffffff");
-assert.deepEqual(page.saved(), {mode: "dark", accent: "#6a4fc4", pack: ""});
+assert.deepEqual(page.saved(), {mode: "dark", accent: "#6a4fc4", pack: "", glass: ""});
 
 // The choice comes back after a reload.
 const reloaded = browser(page.storage);
@@ -110,7 +110,7 @@ assert.equal(reloaded.root.dataset.theme, undefined);
 assert.equal(reloaded.root.dataset.accent, undefined);
 assert.equal(reloaded.properties.size, 0);
 assert.equal(reloaded.bar.attributes.get("content"), "#edf3f8");
-assert.deepEqual(reloaded.saved(), {mode: "light", accent: "#286db7", pack: ""});
+assert.deepEqual(reloaded.saved(), {mode: "light", accent: "#286db7", pack: "", glass: ""});
 
 // Damaged or unsafe stored values fall back to the default instead of reaching the page style.
 for (const stored of ["not json", JSON.stringify({mode: "neon", accent: "red; background:url(x)"}), JSON.stringify([1, 2])]) {
@@ -161,6 +161,41 @@ for (const stored of ["not json", JSON.stringify({mode: "neon", accent: "red; ba
   assert.equal(packed.elements.get("theme-accent").disabled, false);
   assert.equal(packed.saved().pack, "");
 
+  // A glass-style pack: frosted panels, and the colour box chooses the colour inside the glass.
+  const glassPack = {id: "liquid-glass", name: "液态玻璃", mode: "light", background: true, revision: "1", style: "glass",
+    glass: {tint: "#FFFFFF", opacity: 55}, variables: {"--canvas": "#EFE9F3", "--blue": "#6C5CE7", "--ink": "#231F3A", "--white": "#F8F5FA"}};
+  const glassy = browser(new Map(), [glassPack]);
+  await settle();
+  glassy.set("theme-mode", "pack:liquid-glass");
+  const box = glassy.elements.get("theme-accent");
+  assert.equal(glassy.root.dataset.style, "glass");
+  assert.equal(glassy.properties.get("--glass"), "#ffffff");
+  assert.equal(glassy.properties.get("--glass-strength"), "55%");
+  assert.equal(glassy.properties.get("--ink"), "#231F3A");
+  assert.equal(box.disabled, false, "The colour box stays usable for the glass colour");
+  assert.equal(box.value, "#ffffff");
+  assert.equal(box.attributes.get("aria-label"), "玻璃颜色");
+  glassy.set("theme-accent", "#ff9ec4", "input");
+  assert.equal(glassy.properties.get("--glass"), "#ff9ec4");
+  assert.equal(glassy.root.dataset.theme, undefined, "A light glass colour keeps the light theme");
+  assert.equal(glassy.properties.get("--ink"), "#231F3A");
+  assert.deepEqual(glassy.saved(), {mode: "light", accent: "#286db7", pack: "liquid-glass", glass: "#ff9ec4"});
+  // A dark colour in the glass switches text and controls to the dark side instead of leaving dark text on dark glass.
+  glassy.set("theme-accent", "#14224a");
+  assert.equal(glassy.properties.get("--glass"), "#14224a");
+  assert.equal(glassy.root.dataset.theme, "dark");
+  assert.equal(glassy.properties.has("--ink"), false, "The light theme's text colour is not forced onto dark glass");
+  assert.equal(glassy.properties.get("--blue"), "#6C5CE7");
+  assert.ok(glassy.properties.get("--glass-back").includes("var(--canvas)"));
+  const glassAgain = browser(glassy.storage);
+  assert.equal(glassAgain.properties.get("--glass"), "#14224a", "The glass colour is remembered");
+  glassy.click("theme-reset");
+  assert.equal(glassy.root.dataset.style, undefined);
+  assert.equal(glassy.properties.size, 0);
+  assert.equal(box.attributes.get("aria-label"), "主题色");
+  assert.match(css, /:root\[data-style="glass"\] \.connection-strip[^{]*\{[^}]*backdrop-filter: blur/);
+  assert.match(css, /:root\[data-style="glass"\] button\.primary \{[^}]*linear-gradient/);
+
   // A pack that was removed on the PC falls back to the basic look.
   const removed = browser(remembered, []);
   assert.equal(removed.root.dataset.theme, "dark", "Shown from the remembered copy first");
@@ -168,7 +203,7 @@ for (const stored of ["not json", JSON.stringify({mode: "neon", accent: "red; ba
   assert.equal(removed.root.dataset.backdrop, undefined);
   assert.equal(removed.properties.size, 0);
   assert.equal(removed.saved().pack, "");
-  console.log("Mobile theme packs passed: listed from the PC, colours, icons and background applied and undone, remembered, removed packs dropped, unsafe values ignored");
+  console.log("Mobile theme packs passed: listed from the PC, colours, icons and background applied and undone, remembered, removed packs dropped, unsafe values ignored, glass style with its own glass colour");
 })().catch(error => { console.error(error); process.exit(1); });
 
 // The style sheet keeps white as the default surface and defines the dark theme and readable button text.

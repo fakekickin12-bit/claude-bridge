@@ -35,7 +35,7 @@ def test_any_accent_keeps_text_buttons_and_icons_readable(mode, accent):
     assert theme.contrast(colours["accent_text"], colours["surface"]) >= 4.5, "Icons and the status pill text"
     assert theme.contrast(colours["text"], colours["accent_soft"]) >= 4.5, "Text on a hovered or selected row"
     for value in colours.values():
-        assert re.fullmatch(r"#[0-9A-F]{6}|light|dark|[\d.,]+", value), value
+        assert re.fullmatch(r"#[0-9A-F]{6}|light|dark|flat|glass|[\d.,]+", value), value
     # The amber "reply waiting" chip never changes with the theme.
     assert (colours["chip_bg"], colours["chip_text"]) == ("#FFD24A", "#17355A")
 

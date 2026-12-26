@@ -158,7 +158,15 @@
     }
     return {mode: saved.mode === "dark" ? "dark" : "light",
       accent: typeof saved.accent === "string" && /^#[0-9a-f]{6}$/i.test(saved.accent) ? saved.accent.toLowerCase() : defaultAccent,
-      pack: typeof saved.pack === "string" && /^[a-z0-9][a-z0-9-]{0,39}$/.test(saved.pack) ? saved.pack : ""};
+      pack: typeof saved.pack === "string" && /^[a-z0-9][a-z0-9-]{0,39}$/.test(saved.pack) ? saved.pack : "",
+      // This browser's own colour inside the glass of a glass-style theme; empty means the theme's.
+      glass: typeof saved.glass === "string" && /^#[0-9a-f]{6}$/i.test(saved.glass) ? saved.glass.toLowerCase() : ""};
+  }
+
+  function luminanceOf(colour) {
+    const [red, green, blue] = [1, 3, 5].map(index => parseInt(colour.slice(index, index + 2), 16) / 255)
+      .map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
   }
 
   // A theme pack as the PC described it, reduced to values that are safe to put into the page's style.
@@ -174,8 +182,11 @@
     }
     const chime = (Array.isArray(value.chime) ? value.chime : []).filter(note => Array.isArray(note) && note.length === 2
       && note.every(Number.isFinite) && note[0] >= 100 && note[0] <= 4000 && note[1] >= 0.03 && note[1] <= 0.6).slice(0, 12);
+    const strength = Number(value.glass?.opacity);
     return {id: value.id, name: typeof value.name === "string" ? value.name.slice(0, 40) : value.id, mode: value.mode === "dark" ? "dark" : "light",
-      variables, icons, chime, background: value.background === true,
+      variables, icons, chime, background: value.background === true, style: value.style === "glass" ? "glass" : "flat",
+      glass: {tint: typeof value.glass?.tint === "string" && /^#[0-9a-f]{6}$/i.test(value.glass.tint) ? value.glass.tint.toLowerCase() : "#ffffff",
+        opacity: Number.isFinite(strength) && strength >= 30 && strength <= 95 ? Math.round(strength) : 55},
       revision: typeof value.revision === "string" && /^[0-9a-f]{1,32}$/.test(value.revision) ? value.revision : "0"};
   }
 
@@ -216,17 +227,32 @@
       for (const name of packProperties) root.style.removeProperty(name);
       packProperties = [];
       delete root.dataset.backdrop;
+      delete root.dataset.style;
       root.style.removeProperty("--backdrop");
       applyPackIcons(pack);
     }
+    const glass = pack?.style === "glass";
     if (pack && root?.style && root.dataset) {
       // A theme pack from the PC: its colours, redrawn icons and background replace the basic look.
-      if (pack.mode === "dark") root.dataset.theme = "dark";
+      const tint = glass ? theme.glass || pack.glass.tint : "";
+      // A dark colour in the glass of a light theme (or the reverse) takes the other side's text and controls.
+      const dark = glass ? luminanceOf(tint) < 0.179 : pack.mode === "dark";
+      const flipped = dark !== (pack.mode === "dark");
+      if (dark) root.dataset.theme = "dark";
       else delete root.dataset.theme;
       root.dataset.accent = "custom";
-      for (const [name, colour] of Object.entries(pack.variables)) {
-        root.style.setProperty(name, colour);
+      const set = (name, value) => {
+        root.style.setProperty(name, value);
         packProperties.push(name);
+      };
+      for (const [name, colour] of Object.entries(pack.variables)) {
+        if (!flipped || name === "--blue" || name === "--blue-dark" || name === "--on-accent") set(name, colour);
+      }
+      if (glass) {
+        root.dataset.style = "glass";
+        set("--glass", tint);
+        set("--glass-strength", `${pack.glass.opacity}%`);
+        if (flipped) set("--glass-back", "color-mix(in srgb, var(--canvas) 60%, transparent)");
       }
       if (pack.background) {
         root.dataset.backdrop = "1";
@@ -255,8 +281,11 @@
     }
     if (ui.themeMode) ui.themeMode.value = pack ? `pack:${pack.id}` : theme.mode;
     if (ui.themeAccent) {
-      ui.themeAccent.value = theme.accent;
-      ui.themeAccent.disabled = Boolean(pack);
+      // In a glass-style theme the colour box chooses the colour inside the glass.
+      ui.themeAccent.value = glass ? theme.glass || pack.glass.tint : theme.accent;
+      ui.themeAccent.disabled = Boolean(pack) && !glass;
+      ui.themeAccent.title = glass ? "玻璃颜色：玻璃里面的颜色，深色会让文字自动变浅" : "自定义主题色：按钮、选中项和图标的颜色";
+      ui.themeAccent.setAttribute?.("aria-label", glass ? "玻璃颜色" : "主题色");
     }
     if (save) {
       try {
@@ -2046,9 +2075,10 @@
     applyTheme(value.startsWith("pack:") ? {...readTheme(), pack: value.slice(5)}
       : {...readTheme(), pack: "", mode: value === "dark" ? "dark" : "light"}, true);
   });
-  ui.themeAccent?.addEventListener("input", () => applyTheme({...readTheme(), accent: ui.themeAccent.value}, true));
-  ui.themeAccent?.addEventListener("change", () => applyTheme({...readTheme(), accent: ui.themeAccent.value}, true));
-  ui.themeReset?.addEventListener("click", () => applyTheme({mode: "light", accent: defaultAccent, pack: ""}, true));
+  const colourChosen = () => applyTheme({...readTheme(), [activePack?.style === "glass" ? "glass" : "accent"]: ui.themeAccent.value}, true);
+  ui.themeAccent?.addEventListener("input", colourChosen);
+  ui.themeAccent?.addEventListener("change", colourChosen);
+  ui.themeReset?.addEventListener("click", () => applyTheme({mode: "light", accent: defaultAccent, pack: "", glass: ""}, true));
   ui.voice?.addEventListener("click", toggleVoice);
   ui.profile.addEventListener("change", () => {
     selectedProfile = ui.profile.value;

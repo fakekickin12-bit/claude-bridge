@@ -101,7 +101,8 @@ def main():
             def pick_christmas(dialog):
                 assert dialog.findChild(desktop.QTabWidget).count() == 6
                 names = [dialog.theme_pack.itemText(index) for index in range(dialog.theme_pack.count())]
-                assert names[0].startswith("基础主题") and {"圣诞", "春节", "智能体", "动漫"} <= set(names)
+                assert names[0].startswith("基础主题") and {"圣诞", "春节", "智能体", "动漫", "液态玻璃"} <= set(names)
+                assert not dialog.glass_pick.isEnabled() and "玻璃风格" in dialog.glass_note.text()
                 dialog.theme_pack.setCurrentIndex(dialog.theme_pack.findData("christmas"))
                 assert not dialog.theme_mode.isEnabled() and "圣诞" in dialog.accent_label.text()
                 assert "圣诞" in dialog.background_note.text()
@@ -244,10 +245,52 @@ def main():
             window.reply_sound.setChecked(True)
             assert window.config["reply_sound"] is True and len(played) == count + 1
 
+            # --- Liquid glass: frosted cards, pill buttons, and any colour inside the glass --------------------------
+            def pick_glass(dialog):
+                dialog.theme_pack.setCurrentIndex(dialog.theme_pack.findData("liquid-glass"))
+                assert dialog.card_opacity.value() == 55, "Starts from the see-through amount the theme was drawn for"
+                assert dialog.glass_pick.isEnabled() and "主题自带" in dialog.glass_note.text()
+            settings(window, "appearance", pick_glass)
+            card = window.findChildren(desktop.Card)[0]
+            assert desktop.PALETTE["style"] == "glass" and desktop.CARD_ALPHA == round(255 * 0.55) and window.backdrop.has_image()
+            assert "QWidget#backdrop QPushButton#primary" in application.styleSheet()
+            frame = window.grab().toImage()
+            inside = card.mapTo(window, desktop.QPoint(card.width() // 2, 14))
+            clear = frame.pixelColor(inside)
+            assert clear != QColor(desktop.PALETTE["surface"]) and clear.lightness() > 200, "Light, see-through glass rather than a flat fill"
+            corner = card.mapTo(window, desktop.QPoint(card.EDGE + 1, card.EDGE))
+            assert frame.pixelColor(corner) != clear, "Rounded glass corners"
+            assert window.both_button.height() >= 34 and window.source.palette() is not None
+
+            def pink_glass(dialog):
+                with patch("PySide6.QtWidgets.QColorDialog.getColor", return_value=QColor("#FF6FA8")):
+                    dialog.pick_glass()
+                assert dialog.glass_tint == "#FF6FA8" and "自选" in dialog.glass_note.text()
+            settings(window, "appearance", pink_glass)
+            pink = window.grab().toImage().pixelColor(inside)
+            assert desktop.PALETTE["glass_tint"] == "#FF6FA8" and pink.red() - pink.green() > 25, "The glass takes the chosen colour"
+            assert desktop.PALETTE["mode"] == "light"
+
+            def navy_glass(dialog):
+                dialog.choose_glass("#14224A")
+            settings(window, "appearance", navy_glass)
+            navy = window.grab().toImage().pixelColor(inside)
+            assert desktop.PALETTE["mode"] == "dark" and navy.lightness() < 120, "A dark glass colour makes dark glass"
+            assert QColor(desktop.PALETTE["text"]).lightness() > 200 and window.dark_action.isChecked(), "and light text"
+
+            def own_colour_again(dialog):
+                dialog.glass_reset.click()
+                assert dialog.glass_tint == "" and "主题自带" in dialog.glass_note.text()
+            settings(window, "appearance", own_colour_again)
+            assert desktop.PALETTE["glass_tint"] == "#FFFFFF" and window.config["theme"]["glass_tint"] == ""
+
             # --- The quick dark-mode switch returns to the basic theme ----------------------------------------------
             window.dark_action.trigger()
-            assert desktop.PACK is None and desktop.PALETTE["mode"] == "light" and window.config["theme"]["pack"] == ""
+            assert desktop.PACK is None and desktop.PALETTE["mode"] == "dark" and window.config["theme"]["pack"] == ""
+            assert desktop.PALETTE["style"] == "flat" and "QWidget#backdrop" not in application.styleSheet()
             assert "基础主题" in window.statusBar().currentMessage()
+            window.dark_action.trigger()
+            assert desktop.PALETTE["mode"] == "light"
             assert image_of(window.windowIcon()) == plain_icon and image_of(window.both_button.icon()) == plain_send
 
             # A pack that disappears from disk falls back to the basic theme at the next start.

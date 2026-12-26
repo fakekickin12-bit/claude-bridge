@@ -14,6 +14,9 @@ in <data>/themes/ and can be added or replaced without updating the program.
       app_icon      optional .svg for the window and taskbar icon
       chime         optional notes [[frequency_hz, seconds], ...] for the new-reply sound
       sound         optional .wav file for the new-reply sound (used instead of chime)
+      style         optional "glass": frosted see-through cards, pill buttons and gradients
+      glass         optional, for the glass style: {"tint": "#RRGGBB", "second": "#RRGGBB", "opacity": 30-95};
+                    the user can replace the tint (the colour inside the glass) in the settings
 """
 from __future__ import annotations
 
@@ -116,11 +119,21 @@ def load(folder, *, builtin=False):
             raise PackError(f"主题包「{identifier}」的 chime 需要是 1–12 个 [频率, 秒] 音符。")
         chime = [(float(frequency), float(seconds)) for frequency, seconds in notes]
     description = value.get("description") if isinstance(value.get("description"), str) else ""
+    glass = value.get("glass") if isinstance(value.get("glass"), dict) else {}
+    for key in ("tint", "second"):
+        if key in glass and not (isinstance(glass[key], str) and COLOUR.fullmatch(glass[key])):
+            raise PackError(f"主题包「{identifier}」的玻璃颜色 {key} 需要是 #RRGGBB 颜色。")
+    strength = glass.get("opacity", 55)
+    if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not 30 <= strength <= 95:
+        raise PackError(f"主题包「{identifier}」的玻璃不透明度需要在 30 到 95 之间。")
     return {"id": identifier, "name": name.strip(), "description": description[:200],
             "mode": "dark" if value.get("mode") == "dark" else "light", "accent": accent.upper(), "colors": colours,
             "background": member(folder, value.get("background"), IMAGES), "icons": icons,
             "app_icon": member(folder, value.get("app_icon"), {".svg"}), "sound": member(folder, value.get("sound"), {".wav"}),
-            "chime": chime, "folder": folder, "builtin": builtin}
+            "chime": chime, "folder": folder, "builtin": builtin,
+            "style": "glass" if value.get("style") == "glass" else "flat",
+            "glass": {"tint": glass.get("tint", "#FFFFFF").upper(), "second": glass.get("second", accent).upper(),
+                      "opacity": int(strength)}}
 
 
 def discover(data_dir=None):
@@ -206,4 +219,5 @@ def public(pack):
         stamp.update(f"{file.relative_to(pack['folder']).as_posix()}:{file.stat().st_size}:{file.stat().st_mtime_ns}\n".encode())
     return {"id": pack["id"], "name": pack["name"], "mode": pack["mode"], "accent": pack["accent"], "colors": dict(pack["colors"]),
             "icons": {name: value for name, (kind, value) in pack["icons"].items() if kind == "path"},
-            "background": pack["background"] is not None, "revision": stamp.hexdigest()[:16]}
+            "background": pack["background"] is not None, "revision": stamp.hexdigest()[:16],
+            "style": pack["style"], "glass": dict(pack["glass"])}

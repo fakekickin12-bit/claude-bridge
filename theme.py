@@ -20,7 +20,7 @@ DEFAULT_CARD_OPACITY = 90
 
 def defaults():
     return {"mode": "light", "accent": DEFAULT_ACCENT, "pack": "", "background": "theme", "background_file": "",
-            "card_opacity": DEFAULT_CARD_OPACITY}
+            "card_opacity": DEFAULT_CARD_OPACITY, "glass_tint": ""}
 
 
 def settings(value):
@@ -32,13 +32,16 @@ def settings(value):
     """
     value = value if isinstance(value, dict) else {}
     accent, pack, file, opacity = value.get("accent"), value.get("pack"), value.get("background_file"), value.get("card_opacity")
+    tint = value.get("glass_tint")
     return {"mode": value.get("mode") if value.get("mode") in MODES else "light",
             "accent": accent.upper() if isinstance(accent, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", accent) else DEFAULT_ACCENT,
             "pack": pack if isinstance(pack, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", pack) else "",
             "background": value.get("background") if value.get("background") in BACKGROUNDS else "theme",
             "background_file": file if isinstance(file, str) and re.fullmatch(r"custom-[0-9a-f]{12}\.(jpg|png)", file) else "",
             "card_opacity": (min(100, max(40, int(opacity))) if isinstance(opacity, (int, float)) and not isinstance(opacity, bool)
-                             else DEFAULT_CARD_OPACITY)}
+                             else DEFAULT_CARD_OPACITY),
+            # The user's own colour inside the glass of a glass-style theme; empty means the theme's.
+            "glass_tint": tint.upper() if isinstance(tint, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", tint) else ""}
 
 
 def rgb(colour):
@@ -64,13 +67,27 @@ def contrast(first, second):
 
 
 def readable(colour, background, minimum=4.5):
-    """Move a colour toward black or white until text in it can be read on the background."""
-    toward = "#000000" if luminance(background) > 0.4 else "#FFFFFF"
+    """Move a colour toward black or white, whichever reads better, until text in it can be read on the background."""
+    toward = "#000000" if contrast("#000000", background) >= contrast("#FFFFFF", background) else "#FFFFFF"
     for step in range(0, 21):
         candidate = mix(colour, toward, step / 20)
         if contrast(candidate, background) >= minimum:
             return candidate
     return toward
+
+
+LIGHT = {"window": "#E9EFF6", "surface": "#FFFFFF", "inset": "#F6F9FC", "border": "#D3DEEA", "border_strong": "#BCCBDE",
+         "text": "#192E47", "muted": "#60758C", "heading": "#173D68", "control": "#FAFCFF", "disabled_text": "#9CACBD",
+         "disabled_bg": "#E5EBF2", "menubar": "#FFFFFF", "menu": "#FFFFFF", "statusbar": "#DDE7F1",
+         "terminal_bg": "#172F48", "terminal_text": "#D6E7F8", "tab": "#DFE8F2",
+         "good_bg": "#D5F0E3", "good_text": "#17694C", "warn_bg": "#FFE9A8", "warn_text": "#7A5200",
+         "attention_bg": "#FFF2BD", "attention_text": "#956600", "shadow": "23,61,104", "shadow_strength": "1"}
+DARK = {"window": "#0F1722", "surface": "#18222F", "inset": "#111A25", "border": "#2B3A4D", "border_strong": "#3A4B61",
+        "text": "#E3ECF6", "muted": "#93A6BB", "heading": "#F0F5FB", "control": "#1E2A39", "disabled_text": "#5F7186",
+        "disabled_bg": "#18212C", "menubar": "#18222F", "menu": "#1B2633", "statusbar": "#131C27",
+        "terminal_bg": "#0B121B", "terminal_text": "#D6E7F8", "tab": "#131C27",
+        "good_bg": "#173A2E", "good_text": "#8FE0BD", "warn_bg": "#4A3A0E", "warn_text": "#FFD978",
+        "attention_bg": "#4A3A0E", "attention_text": "#FFD978", "shadow": "0,0,0", "shadow_strength": "2.2"}
 
 
 def palette(value=None, pack=None):
@@ -83,25 +100,38 @@ def palette(value=None, pack=None):
     if pack:
         theme = {**theme, "mode": pack["mode"], "accent": pack["accent"]}
     accent, dark = theme["accent"], theme["mode"] == "dark"
-    if dark:
-        base = {"window": "#0F1722", "surface": "#18222F", "inset": "#111A25", "border": "#2B3A4D", "border_strong": "#3A4B61",
-                "text": "#E3ECF6", "muted": "#93A6BB", "heading": "#F0F5FB", "control": "#1E2A39", "disabled_text": "#5F7186",
-                "disabled_bg": "#18212C", "menubar": "#18222F", "menu": "#1B2633", "statusbar": "#131C27",
-                "terminal_bg": "#0B121B", "terminal_text": "#D6E7F8", "tab": "#131C27",
-                "good_bg": "#173A2E", "good_text": "#8FE0BD", "warn_bg": "#4A3A0E", "warn_text": "#FFD978",
-                "attention_bg": "#4A3A0E", "attention_text": "#FFD978", "shadow": "0,0,0", "shadow_strength": "2.2"}
-    else:
-        base = {"window": "#E9EFF6", "surface": "#FFFFFF", "inset": "#F6F9FC", "border": "#D3DEEA", "border_strong": "#BCCBDE",
-                "text": "#192E47", "muted": "#60758C", "heading": "#173D68", "control": "#FAFCFF", "disabled_text": "#9CACBD",
-                "disabled_bg": "#E5EBF2", "menubar": "#FFFFFF", "menu": "#FFFFFF", "statusbar": "#DDE7F1",
-                "terminal_bg": "#172F48", "terminal_text": "#D6E7F8", "tab": "#DFE8F2",
-                "good_bg": "#D5F0E3", "good_text": "#17694C", "warn_bg": "#FFE9A8", "warn_text": "#7A5200",
-                "attention_bg": "#FFF2BD", "attention_text": "#956600", "shadow": "23,61,104", "shadow_strength": "1"}
+    base = dict(DARK if dark else LIGHT)
     if pack:
         base.update(pack.get("colors", {}))
+    glass = bool(pack) and pack.get("style") == "glass"
+    wash = 0
+    if glass:
+        # The cards are tinted glass over the background. Work out roughly what colour that makes, so text,
+        # inputs and borders suit whatever colour the user puts in the glass.
+        raw = value if isinstance(value, dict) else {}
+        strength = theme["card_opacity"] if "card_opacity" in raw else pack["glass"]["opacity"]
+        tint = theme["glass_tint"] or pack["glass"]["tint"]
+        behind = base["window"]
+        if (contrast("#FFFFFF", tint) > contrast("#000000", tint)) != dark:
+            # A glass colour on the other side (a dark colour in a light theme, or the reverse): the whole
+            # interface takes the matching mode, so menus and dialogs stay readable too, and the glass is
+            # backed by that mode's window colour so the picture behind it cannot wash the text out.
+            dark = not dark
+            base = dict(DARK if dark else LIGHT)
+            behind, wash = mix(behind, base["window"], 0.6), 153
+        surface = mix(behind, tint, strength / 100)
+        # Wells and buttons move away from the text colour, so a colour near the middle stays readable.
+        base.update(surface=surface, inset=mix(surface, "#000000" if dark else "#FFFFFF", 0.22 if dark else 0.55),
+                    control=mix(surface, "#000000" if dark else "#FFFFFF", 0.10 if dark else 0.65),
+                    border=mix(surface, "#FFFFFF", 0.22 if dark else 0.60),
+                    border_strong=mix(surface, "#FFFFFF" if dark else "#000000", 0.32 if dark else 0.14),
+                    disabled_bg=mix(surface, "#808080", 0.12), disabled_text=mix(surface, "#FFFFFF" if dark else "#000000", 0.38))
+        theme = {**theme, "mode": "dark" if dark else "light"}
+    if pack:
         # Text has to stay readable on whatever surface a pack chooses.
         for key, minimum in (("text", 7), ("heading", 4.5), ("muted", 4.5)):
             base[key] = readable(base[key], base["surface"], minimum)
+            base[key] = readable(base[key], base["inset"], 4.5)
         base["terminal_text"] = readable(base["terminal_text"], base["terminal_bg"], 7)
     surface = base["surface"]
     on_accent = "#FFFFFF" if contrast("#FFFFFF", accent) >= 3 else "#10202F"
@@ -116,7 +146,11 @@ def palette(value=None, pack=None):
         focus=readable(accent, surface, 3),
         # The alert chip stays amber in every theme: it means "a reply is waiting".
         chip_bg="#FFD24A", chip_text="#17355A")
-    base["inset_fill"] = base["inset"]
+    base["inset_fill"], base["terminal_fill"] = base["inset"], base["terminal_bg"]
+    base.update(style="glass" if glass else "flat",
+                glass_tint=(theme["glass_tint"] or pack["glass"]["tint"]) if glass else surface,
+                glass_second=pack["glass"]["second"] if glass else accent,
+                glass_wash=str(wash), accent_light=mix(accent, "#FFFFFF", 0.32))
     return base
 
 
@@ -124,8 +158,12 @@ def see_through(colours, opacity):
     """The same palette with the input areas let through to a background image by `opacity` percent."""
     if opacity >= 100:
         return colours
-    red, green, blue = rgb(colours["inset"])
-    return {**colours, "inset_fill": f"rgba({red}, {green}, {blue}, {round(255 * opacity / 100)})"}
+    def alpha(colour, percent):
+        red, green, blue = rgb(colour)
+        return f"rgba({red}, {green}, {blue}, {round(255 * min(100, percent) / 100)})"
+    return {**colours, "inset_fill": alpha(colours["inset"], opacity),
+            # The reply area stays the most solid part: it holds the longest text.
+            "terminal_fill": alpha(colours["terminal_bg"], opacity + 30) if colours.get("style") == "glass" else colours["terminal_bg"]}
 
 
 QSS = Template("""
@@ -194,8 +232,30 @@ QHeaderView::section { background: $tab; color: $text; border: 0; padding: 6px; 
 """)
 
 
+# The glass style, for the main window only: pill buttons, gradients and see-through wells.
+GLASS_QSS = Template("""
+QWidget#backdrop QPushButton { background: $control; border: 1px solid $border; border-radius: 17px;
+    padding: 8px 18px; min-height: 18px; }
+QWidget#backdrop QPushButton:hover { background: $accent_soft; border-color: $focus; }
+QWidget#backdrop QPushButton:pressed { background: $accent_wash; }
+QWidget#backdrop QPushButton#primary { color: $on_accent; border: 1px solid $accent_light;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 $accent_light, stop:1 $accent); }
+QWidget#backdrop QPushButton#primary:hover {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 $accent, stop:1 $glass_second); }
+QWidget#backdrop QPushButton#replyTranslate:checked { color: $on_accent; border: 1px solid $accent_light;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 $accent_light, stop:1 $accent); }
+QWidget#backdrop QPushButton:disabled { color: $disabled_text; background: $disabled_bg; border-color: $border; }
+QWidget#backdrop QPlainTextEdit { background: $inset_fill; border: 1px solid $border; border-radius: 16px; }
+QWidget#backdrop QPlainTextEdit:focus { background: $inset; border: 1px solid $focus; }
+QWidget#backdrop QPlainTextEdit#terminal { background: $terminal_fill; border: 1px solid $border; }
+QWidget#backdrop QComboBox { background: $control; border: 1px solid $border; border-radius: 17px; padding: 7px 14px; }
+QWidget#backdrop QComboBox#modelSelector::drop-down { background: transparent; border-left: 0; }
+""")
+
+
 def qss(colours=None):
-    return QSS.substitute(colours or palette())
+    colours = colours or palette()
+    return QSS.substitute(colours) + (GLASS_QSS.substitute(colours) if colours.get("style") == "glass" else "")
 
 
 def web_variables(value=None, pack=None):

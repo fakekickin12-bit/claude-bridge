@@ -35,7 +35,7 @@ def tone(path, *, seconds=0.5, rate=8000, width=2, channels=1):
 
 def test_shipped_packs_load_and_keep_every_text_readable(tmp_path):
     packs, problems = themepacks.discover(tmp_path)
-    assert set(packs) == {"christmas", "spring-festival", "agent", "anime"} and not problems
+    assert set(packs) == {"christmas", "spring-festival", "agent", "anime", "liquid-glass"} and not problems
     for pack in packs.values():
         assert pack["builtin"] and pack["background"].is_file() and pack["app_icon"].is_file() and pack["chime"]
         assert set(pack["icons"]) <= set(brand.ICONS)
@@ -53,6 +53,39 @@ def test_shipped_packs_load_and_keep_every_text_readable(tmp_path):
         **theme.defaults(), "card_opacity": 40}
     assert theme.settings({"pack": "agent", "background": "custom", "background_file": "custom-0123456789ab.jpg", "card_opacity": 70})["pack"] == "agent"
     assert "rgba(" in theme.see_through(theme.palette(), 80)["inset_fill"] and theme.see_through(theme.palette(), 100) == theme.palette()
+
+
+def test_glass_style_takes_any_colour_inside_the_glass_and_keeps_everything_readable(tmp_path):
+    pack = themepacks.discover(tmp_path)[0]["liquid-glass"]
+    assert pack["style"] == "glass" and pack["glass"] == {"tint": "#FFFFFF", "second": "#3CCFC0", "opacity": 55}
+    assert themepacks.discover(tmp_path)[0]["agent"]["style"] == "flat"
+    own = theme.palette({"pack": "liquid-glass", "card_opacity": 55}, pack)
+    assert own["style"] == "glass" and own["glass_tint"] == "#FFFFFF" and own["mode"] == "light" and own["glass_wash"] == "0"
+    assert "QWidget#backdrop QPushButton#primary" in theme.qss(own) and "qlineargradient" in theme.qss(own)
+    assert "QWidget#backdrop" not in theme.qss(theme.palette()) and theme.palette()["style"] == "flat"
+    # Any colour may go inside the glass, at any strength the slider allows.
+    for tint in ("#FFFFFF", "#FF9EC4", "#FFD24A", "#3CCFC0", "#808080", "#7C6CF2", "#B3261E", "#14224A", "#000000"):
+        for strength in (40, 55, 80, 100):
+            colours = theme.palette({"pack": "liquid-glass", "card_opacity": strength, "glass_tint": tint}, pack)
+            assert colours["glass_tint"] == tint
+            # A colour in the middle cannot give more than about 4.6:1 with any text; lighter and darker ones give 7:1.
+            middle = 0.1 < theme.luminance(colours["surface"]) < 0.3
+            for key, minimum in (("text", 4.5 if middle else 7), ("heading", 4.5), ("muted", 4.5), ("accent_text", 4.5)):
+                assert theme.contrast(colours[key], colours["surface"]) >= minimum, (tint, strength, key)
+            assert theme.contrast(colours["text"], colours["inset"]) >= 4.5, (tint, strength)
+            assert theme.contrast(colours["text"], colours["control"]) >= 4.5, (tint, strength)
+            # Menus and dialogs follow the side the glass colour is on, so their text stays readable too.
+            assert theme.contrast(colours["text"], colours["menu"]) >= 4.5 and theme.contrast(colours["text"], colours["window"]) >= 4.5, (tint, strength)
+            theme.qss(theme.see_through(colours, strength))
+    dark = theme.palette({"pack": "liquid-glass", "card_opacity": 55, "glass_tint": "#14224A"}, pack)
+    assert dark["mode"] == "dark" and dark["glass_wash"] == "153" and theme.luminance(dark["text"]) > 0.6
+    assert theme.settings({"glass_tint": "#ff9ec4"})["glass_tint"] == "#FF9EC4"
+    for bad in ("red", "#12345", "url(x)", 5, None):
+        assert theme.settings({"glass_tint": bad})["glass_tint"] == ""
+    # The phone gets the theme's own see-through amount when nothing was chosen.
+    assert theme.palette(None, pack)["surface"] == theme.palette({"card_opacity": 55}, pack)["surface"]
+    see = theme.see_through(own, 55)
+    assert see["inset_fill"].startswith("rgba(") and see["terminal_fill"].startswith("rgba(") and see["terminal_fill"].endswith(", 217)")
 
 
 def test_a_pack_is_separate_content_that_can_be_added_replaced_and_overrides_a_shipped_one(tmp_path):
@@ -76,12 +109,13 @@ def test_a_pack_is_separate_content_that_can_be_added_replaced_and_overrides_a_s
     ({"background": "../secret.png"}, "文件名无效"), ({"background": "missing.png"}, "缺少文件"),
     ({"background": "notes.txt"}, "不支持"), ({"chime": [[20, 0.1]]}, "chime"), ({"chime": [[440, 9]]}, "chime"),
     ({"sound": "song.mp3"}, "不支持"), ({"app_icon": "icon.png"}, "不支持"),
+    ({"style": "glass", "glass": {"tint": "blue"}}, "玻璃颜色"), ({"style": "glass", "glass": {"opacity": 5}}, "玻璃不透明度"),
 ])
 def test_a_damaged_pack_is_reported_and_never_stops_the_others(tmp_path, manifest, message):
     make_pack(themepacks.user_folder(tmp_path) / "broken", **manifest)
     (themepacks.user_folder(tmp_path) / "broken" / "notes.txt").write_text("x")
     packs, problems = themepacks.discover(tmp_path)
-    assert "broken" not in packs and len(packs) == 4 and len(problems) == 1 and message in problems[0]
+    assert "broken" not in packs and len(packs) == 5 and len(problems) == 1 and message in problems[0]
 
 
 def test_import_takes_only_theme_content_out_of_a_zip_and_keeps_the_installed_pack_on_failure(tmp_path):
@@ -204,8 +238,10 @@ def test_phone_lists_packs_and_serves_only_their_background_to_paired_devices(tm
         code = next(line.split("：", 1)[1].strip() for line in note.read_text(encoding="utf-8").splitlines() if line.startswith("配对码："))
         assert client.post("/api/login", headers={"Origin": origin}, json={"code": code, "label": "Synthetic phone"}).status_code == 200
         listed = client.get("/api/themes").json()["themes"]
-        assert [item["id"] for item in listed] == ["agent", "anime", "christmas", "spring-festival", "ocean"] or \
-            {item["id"] for item in listed} == {"agent", "anime", "christmas", "spring-festival", "ocean"}
+        assert {item["id"] for item in listed} == {"agent", "anime", "christmas", "spring-festival", "liquid-glass", "ocean"}
+        glass = next(item for item in listed if item["id"] == "liquid-glass")
+        assert glass["style"] == "glass" and glass["glass"] == {"tint": "#FFFFFF", "second": "#3CCFC0", "opacity": 55}
+        assert next(item for item in listed if item["id"] == "agent")["style"] == "flat"
         ocean = next(item for item in listed if item["id"] == "ocean")
         assert ocean["icons"] == {"send": "M2 2h20v20H2Z"} and ocean["chime"] == [[440.0, 0.1]] and ocean["background"] is False
         assert ocean["variables"]["--blue"] == "#336699" and str(tmp_path) not in json.dumps(listed)

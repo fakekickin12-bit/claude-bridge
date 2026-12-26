@@ -10,8 +10,8 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QByteArray, QEvent, QObject, QRectF, QSize, QRunnable, QSignalBlocker, QThreadPool, QTimer, Qt, Signal, QUrl
-from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QFont, QIcon, QImage, QImageReader, QKeySequence, QPainter, QPalette, QPen, QPixmap, QShortcut
+from PySide6.QtCore import QBuffer, QByteArray, QEvent, QObject, QPoint, QPointF, QRectF, QSize, QRunnable, QSignalBlocker, QThreadPool, QTimer, Qt, Signal, QUrl
+from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QFont, QIcon, QImage, QImageReader, QKeySequence, QLinearGradient, QPainterPath, QPainter, QPalette, QPen, QPixmap, QShortcut
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
@@ -51,7 +51,8 @@ def resolve_look(config):
         background = DATA_DIR / "backgrounds" / saved["background_file"]
     elif saved["background"] != "none" and pack:
         background = pack["background"]
-    opacity = saved["card_opacity"] if background else 100
+    # Cards are see-through over a picture, and always in a glass-style theme.
+    opacity = saved["card_opacity"] if background or (pack and pack["style"] == "glass") else 100
     return pack, theme.see_through(theme.palette(saved, pack), opacity), background, opacity
 
 
@@ -258,9 +259,15 @@ class Card(QFrame):
         painter.setPen(Qt.PenStyle.NoPen)
         area = QRectF(self.rect()).adjusted(self.EDGE, self.EDGE - 2, -self.EDGE, -self.EDGE)
         red, green, blue = (int(value) for value in PALETTE["shadow"].split(","))
+        glass = PALETTE.get("style") == "glass"
+        corner = 22 if glass else 12
         for spread, alpha in ((6, 5), (4, 8), (2, 12), (1, 16)):
             painter.setBrush(QColor(red, green, blue, min(255, int(alpha * float(PALETTE["shadow_strength"])))))
-            painter.drawRoundedRect(area.adjusted(-spread, -spread + 2, spread, spread + 2), 12 + spread, 12 + spread)
+            painter.drawRoundedRect(area.adjusted(-spread, -spread + 2, spread, spread + 2), corner + spread, corner + spread)
+        if glass:
+            self.paint_glass(painter, area, corner)
+            painter.end()
+            return
         painter.setPen(QPen(QColor(PALETTE["border"]), 1))
         surface = QColor(PALETTE["surface"])
         surface.setAlpha(CARD_ALPHA)
@@ -268,16 +275,54 @@ class Card(QFrame):
         painter.drawRoundedRect(area, 12, 12)
         painter.end()
 
+    def paint_glass(self, painter, area, corner):
+        """A pane of frosted glass: the blurred background, the glass colour, a sheen and a bright rim."""
+        shape = QPainterPath()
+        shape.addRoundedRect(area, corner, corner)
+        painter.setClipPath(shape)
+        backdrop = getattr(self.window(), "backdrop", None)
+        if backdrop is not None and backdrop.has_image() and backdrop.isAncestorOf(self):
+            origin = self.mapTo(backdrop, QPoint(0, 0))
+            painter.drawPixmap(QPointF(-origin.x(), -origin.y()), backdrop.frosted())
+            backing = QColor(PALETTE["window"])
+            backing.setAlpha(int(PALETTE["glass_wash"]))
+            painter.fillPath(shape, backing)
+        else:
+            painter.fillPath(shape, QColor(PALETTE["window"]))
+        tint = QColor(PALETTE["glass_tint"])
+        tint.setAlpha(CARD_ALPHA)
+        painter.fillPath(shape, tint)
+        # Light falls from the top left; the far corner picks up the theme's second colour.
+        sheen = QLinearGradient(area.topLeft(), area.bottomRight())
+        second = QColor(PALETTE["glass_second"])
+        for position, colour, alpha in ((0.0, QColor("#FFFFFF"), 70), (0.4, QColor("#FFFFFF"), 0), (1.0, second, 38)):
+            colour.setAlpha(alpha)
+            sheen.setColorAt(position, colour)
+        painter.fillPath(shape, sheen)
+        painter.setClipping(False)
+        rim = QLinearGradient(area.topLeft(), area.bottomLeft())
+        rim.setColorAt(0, QColor(255, 255, 255, 235))
+        rim.setColorAt(1, QColor(255, 255, 255, 95))
+        painter.setPen(QPen(rim, 1.5))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(area.adjusted(0.75, 0.75, -0.75, -0.75), corner, corner)
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if PALETTE.get("style") == "glass":
+            self.update()   # The glass shows the part of the background that is now behind it.
+
 
 class Backdrop(QWidget):
     """The bottom layer of the window: the theme's or the user's own picture, scaled to cover it."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.path, self.vector, self.picture, self.fitted = None, None, QImage(), QPixmap()
+        self.setObjectName("backdrop")
+        self.path, self.vector, self.picture, self.fitted, self.frost = None, None, QImage(), QPixmap(), QPixmap()
 
     def set_image(self, path):
-        self.path, self.vector, self.picture, self.fitted = path, None, QImage(), QPixmap()
+        self.path, self.vector, self.picture, self.fitted, self.frost = path, None, QImage(), QPixmap(), QPixmap()
         if path is not None and path.suffix.lower() == ".svg":
             renderer = QSvgRenderer(str(path))
             self.vector = renderer if renderer.isValid() and not renderer.defaultSize().isEmpty() else None
@@ -293,11 +338,26 @@ class Backdrop(QWidget):
     def has_image(self):
         return self.vector is not None or not self.picture.isNull()
 
+    def frosted(self):
+        """The picture as seen through frosted glass, prepared once per window size."""
+        self.fit()
+        if self.frost.size() != self.fitted.size():
+            size = self.fitted.size()
+            small = self.fitted.scaled(max(1, size.width() // 24), max(1, size.height() // 24),
+                                       Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            self.frost = small.scaled(size, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            self.frost.setDevicePixelRatio(self.fitted.devicePixelRatio())
+        return self.frost
+
     def paintEvent(self, event):
         if not self.has_image() or self.width() < 1 or self.height() < 1:
             return
+        self.fit()
+        QPainter(self).drawPixmap(0, 0, self.fitted)
+
+    def fit(self):
         ratio = self.devicePixelRatioF()
-        wanted = QSize(round(self.width() * ratio), round(self.height() * ratio))
+        wanted = QSize(round(max(1, self.width()) * ratio), round(max(1, self.height()) * ratio))
         if self.fitted.size() != wanted:
             # Scale once per window size, not on every repaint.
             source = self.vector.defaultSize() if self.vector is not None else self.picture.size()
@@ -313,7 +373,7 @@ class Backdrop(QWidget):
                 painter.drawImage(target, self.picture)
             painter.end()
             self.fitted.setDevicePixelRatio(ratio)
-        QPainter(self).drawPixmap(0, 0, self.fitted)
+            self.frost = QPixmap()
 
 
 class Signals(QObject):
@@ -629,6 +689,21 @@ class Settings(QDialog):
         opacity_row.addWidget(self.card_opacity, 1)
         opacity_row.addWidget(self.card_opacity_label)
         look_form.addRow("卡片不透明度", opacity_row)
+        self.glass_tint = saved_theme["glass_tint"]
+        self.glass_swatch = QPushButton()
+        self.glass_swatch.setObjectName("swatch")
+        self.glass_swatch.setAccessibleName("玻璃颜色")
+        self.glass_swatch.clicked.connect(self.pick_glass)
+        self.glass_pick = button("选择玻璃颜色…", self.pick_glass)
+        self.glass_reset = button("用主题自带的颜色", lambda: self.choose_glass(""))
+        glass_row = QHBoxLayout()
+        glass_row.setSpacing(8)
+        for widget in (self.glass_swatch, self.glass_pick, self.glass_reset):
+            glass_row.addWidget(widget)
+        glass_row.addStretch()
+        look_form.addRow("玻璃颜色", glass_row)
+        self.glass_note = label("", "muted", True)
+        look_form.addRow("", self.glass_note)
         look_form.addRow("", button("恢复默认外观", self.reset_look))
         look_form.addRow(label("默认是浅色界面，菜单为白色。主题包会一起更换配色、图标、背景、窗口图标和提示音；"
                                "把新的主题包放进主题文件夹或用「导入主题包」即可使用，不需要更新程序。"
@@ -637,7 +712,7 @@ class Settings(QDialog):
         look_form.addRow(label("手机 / iPad 网页在各自的浏览器里单独选择外观。", "muted", True))
         tabs.addTab(look, "外观")
         self.choose_accent(self.theme_accent)
-        self.theme_pack.currentIndexChanged.connect(lambda _index: self.refresh_look())
+        self.theme_pack.currentIndexChanged.connect(lambda _index: self.pack_chosen())
         self.background_choice.currentIndexChanged.connect(lambda _index: self.refresh_look())
         self.refresh_look()
 
@@ -714,9 +789,37 @@ class Settings(QDialog):
     def selected_pack(self):
         return self.packs.get(self.theme_pack.currentData())
 
+    def pack_chosen(self):
+        pack = self.selected_pack()
+        if pack is not None and pack["style"] == "glass":
+            # Start from the see-through amount the theme was drawn for; the slider still changes it.
+            self.card_opacity.setValue(pack["glass"]["opacity"])
+        self.refresh_look()
+
+    def choose_glass(self, colour):
+        self.glass_tint = theme.settings({"glass_tint": colour})["glass_tint"]
+        self.refresh_look()
+
+    def pick_glass(self):
+        from PySide6.QtWidgets import QColorDialog
+        pack = self.selected_pack()
+        current = self.glass_tint or (pack["glass"]["tint"] if pack else "#FFFFFF")
+        colour = QColorDialog.getColor(QColor(current), self, "选择玻璃里面的颜色")
+        if colour.isValid():
+            self.choose_glass(colour.name())
+
     def refresh_look(self):
         """A theme pack brings its own mode and colour; say what each background choice will show."""
         pack = self.selected_pack()
+        glass = pack is not None and pack["style"] == "glass"
+        for widget in (self.glass_swatch, self.glass_pick, self.glass_reset):
+            widget.setEnabled(glass)
+        shown = (self.glass_tint or pack["glass"]["tint"]) if glass else PALETTE["disabled_bg"]
+        self.glass_swatch.setStyleSheet(f"background: {shown}; border: 1px solid {PALETTE['border_strong']};")
+        self.glass_note.setText(
+            "只有玻璃风格的主题包（如「液态玻璃」）可以换玻璃颜色。" if not glass else
+            f"玻璃里面的颜色：{self.glass_tint}（自选）。深色会让文字自动变浅。「卡片不透明度」决定颜色有多浓。" if self.glass_tint else
+            f"玻璃里面的颜色：{pack['glass']['tint']}（主题自带）。可以换成任意颜色；「卡片不透明度」决定颜色有多浓。")
         self.theme_mode.setEnabled(pack is None)
         for swatch in self.accent_buttons.values():
             swatch.setEnabled(pack is None)
@@ -768,6 +871,7 @@ class Settings(QDialog):
         self.theme_mode.setCurrentIndex(0)
         self.background_choice.setCurrentIndex(self.background_choice.findData("theme"))
         self.card_opacity.setValue(theme.DEFAULT_CARD_OPACITY)
+        self.glass_tint = ""
         self.choose_accent(theme.DEFAULT_ACCENT)
         self.refresh_look()
 
@@ -1043,7 +1147,8 @@ class Settings(QDialog):
                 raise BridgeError("提示音选了「自定义声音」，但还没有导入声音。请点「导入声音文件…」，或改用其他提示音。")
             self.config["theme"] = {"mode": self.theme_mode.currentData(), "accent": self.theme_accent,
                                     "pack": self.theme_pack.currentData(), "background": self.background_choice.currentData(),
-                                    "background_file": self.background_file, "card_opacity": self.card_opacity.value()}
+                                    "background_file": self.background_file, "card_opacity": self.card_opacity.value(),
+                                    "glass_tint": self.glass_tint}
             self.config["sound"] = self.sound_settings()
             self.config["reply_sound"] = self.sound_enabled.isChecked()
             self.config["windows"] = {"host": self.windows_host.text().strip()}
