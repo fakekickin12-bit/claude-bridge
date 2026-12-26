@@ -1,0 +1,173 @@
+"""Interface colours: a white light theme by default, a dark theme, and a custom accent colour.
+
+Everything that paints the desktop interface takes its colours from one palette
+built here, so a theme change is a single stylesheet swap plus recoloured icons.
+"""
+from __future__ import annotations
+
+import re
+from string import Template
+
+DEFAULT_ACCENT = "#2466AE"
+MODES = {"light": "浅色（白色菜单）", "dark": "深色"}
+# Ready-made theme colours; any other colour can be chosen as a custom accent.
+ACCENTS = {"海蓝": "#2466AE", "青绿": "#0E7C86", "松绿": "#2E7D4F", "葡萄紫": "#6A4FC4", "琥珀橙": "#B8621B", "玫红": "#B83A6B"}
+
+
+def defaults():
+    return {"mode": "light", "accent": DEFAULT_ACCENT}
+
+
+def settings(value):
+    """A saved theme with anything unknown replaced by the default."""
+    value = value if isinstance(value, dict) else {}
+    accent = value.get("accent")
+    return {"mode": value.get("mode") if value.get("mode") in MODES else "light",
+            "accent": accent.upper() if isinstance(accent, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", accent) else DEFAULT_ACCENT}
+
+
+def rgb(colour):
+    return tuple(int(colour[index:index + 2], 16) for index in (1, 3, 5))
+
+
+def mix(first, second, amount):
+    """Blend `amount` of the second colour into the first."""
+    return "#" + "".join(f"{round(a + (b - a) * amount):02X}" for a, b in zip(rgb(first), rgb(second)))
+
+
+def luminance(colour):
+    def channel(value):
+        value /= 255
+        return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+    red, green, blue = (channel(value) for value in rgb(colour))
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def contrast(first, second):
+    lighter, darker = sorted((luminance(first), luminance(second)), reverse=True)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def readable(colour, background, minimum=4.5):
+    """Move a colour toward black or white until text in it can be read on the background."""
+    toward = "#000000" if luminance(background) > 0.4 else "#FFFFFF"
+    for step in range(0, 21):
+        candidate = mix(colour, toward, step / 20)
+        if contrast(candidate, background) >= minimum:
+            return candidate
+    return toward
+
+
+def palette(value=None):
+    """All colours of the interface for one saved theme."""
+    theme = settings(value)
+    accent, dark = theme["accent"], theme["mode"] == "dark"
+    if dark:
+        base = {"window": "#0F1722", "surface": "#18222F", "inset": "#111A25", "border": "#2B3A4D", "border_strong": "#3A4B61",
+                "text": "#E3ECF6", "muted": "#93A6BB", "heading": "#F0F5FB", "control": "#1E2A39", "disabled_text": "#5F7186",
+                "disabled_bg": "#18212C", "menubar": "#18222F", "menu": "#1B2633", "statusbar": "#131C27",
+                "terminal_bg": "#0B121B", "terminal_text": "#D6E7F8", "tab": "#131C27",
+                "good_bg": "#173A2E", "good_text": "#8FE0BD", "warn_bg": "#4A3A0E", "warn_text": "#FFD978",
+                "attention_bg": "#4A3A0E", "attention_text": "#FFD978", "shadow": "0,0,0", "shadow_strength": "2.2"}
+    else:
+        base = {"window": "#E9EFF6", "surface": "#FFFFFF", "inset": "#F6F9FC", "border": "#D3DEEA", "border_strong": "#BCCBDE",
+                "text": "#192E47", "muted": "#60758C", "heading": "#173D68", "control": "#FAFCFF", "disabled_text": "#9CACBD",
+                "disabled_bg": "#E5EBF2", "menubar": "#FFFFFF", "menu": "#FFFFFF", "statusbar": "#DDE7F1",
+                "terminal_bg": "#172F48", "terminal_text": "#D6E7F8", "tab": "#DFE8F2",
+                "good_bg": "#D5F0E3", "good_text": "#17694C", "warn_bg": "#FFE9A8", "warn_text": "#7A5200",
+                "attention_bg": "#FFF2BD", "attention_text": "#956600", "shadow": "23,61,104", "shadow_strength": "1"}
+    surface = base["surface"]
+    on_accent = "#FFFFFF" if contrast("#FFFFFF", accent) >= 3 else "#10202F"
+    base.update(
+        mode=theme["mode"], accent=accent, on_accent=on_accent,
+        accent_hover=mix(accent, "#FFFFFF" if dark else "#000000", 0.14),
+        # Soft washes of the accent for hover, selection and the idle status pill.
+        accent_soft=mix(surface, accent, 0.22 if dark else 0.14),
+        accent_wash=mix(surface, accent, 0.36 if dark else 0.26),
+        selection=mix(surface, accent, 0.45 if dark else 0.32),
+        accent_text=readable(accent, surface),
+        focus=readable(accent, surface, 3),
+        # The alert chip stays amber in every theme: it means "a reply is waiting".
+        chip_bg="#FFD24A", chip_text="#17355A")
+    return base
+
+
+QSS = Template("""
+QWidget { color: $text; font-family: 'Microsoft YaHei UI'; font-size: 13px; }
+QMainWindow, QDialog { background: $window; }
+QFrame#appbar { background: $surface; border-bottom: 1px solid $border; }
+QLabel#brand { font-size: 22px; font-weight: 700; color: $heading; }
+QLabel#subtitle, QLabel#muted { color: $muted; }
+QLabel#muted[attention="true"] { color: $attention_text; background: $attention_bg; padding: 3px 5px; border-radius: 4px; font-weight: 600; }
+QLabel#section { font-size: 16px; font-weight: 600; }
+QLabel#badge { background: $accent_soft; color: $accent_text; padding: 6px 14px; border-radius: 14px; font-weight: 600; }
+QLabel#badge[tone="busy"] { background: $accent; color: $on_accent; }
+QLabel#badge[tone="good"] { background: $good_bg; color: $good_text; }
+QLabel#badge[tone="warn"] { background: $warn_bg; color: $warn_text; }
+QLabel#newReply { background: $chip_bg; color: $chip_text; padding: 3px 10px; border-radius: 10px; font-weight: 700; }
+QPlainTextEdit { background: $inset; border: 1px solid $border; border-radius: 8px;
+    padding: 12px; selection-background-color: $selection; }
+QPlainTextEdit:focus { background: $surface; border: 1px solid $focus; }
+QPlainTextEdit#terminal { background: $terminal_bg; color: $terminal_text; font-family: Consolas; font-size: 14px; }
+QSplitter#conversationSplitter::handle:vertical { background: transparent; border-radius: 3px; margin: 2px 0; }
+QSplitter#conversationSplitter::handle:vertical:hover { background: $accent_wash; }
+QLineEdit, QComboBox { background: $surface; border: 1px solid $border_strong; border-radius: 5px;
+    padding: 7px 9px; min-height: 20px; }
+QComboBox::drop-down { width: 24px; border: 0; }
+QComboBox QAbstractItemView { background: $menu; color: $text; selection-background-color: $accent_soft; selection-color: $text; }
+QPushButton { background: $control; border: 1px solid $border_strong; border-radius: 6px;
+    padding: 9px 15px; font-weight: 500; }
+QPushButton:hover { background: $accent_soft; border-color: $focus; }
+QPushButton:pressed { background: $accent_wash; }
+QPushButton#primary { background: $accent; color: $on_accent; border-color: $accent; font-weight: 600; }
+QPushButton#primary:hover { background: $accent_hover; }
+QPushButton#replyTranslate:checked { background: $accent; color: $on_accent; border-color: $accent; }
+QPushButton#swatch { padding: 0; min-width: 34px; max-width: 34px; min-height: 26px; max-height: 26px; border-radius: 6px; }
+QPushButton:disabled { color: $disabled_text; background: $disabled_bg; border-color: $border; }
+QToolButton { color: $text; }
+QListWidget { background: transparent; border: 0; outline: 0; }
+QListWidget::item { padding: 11px 7px; border-bottom: 1px solid $border; }
+QListWidget::item:selected { background: $accent_wash; color: $heading; border-radius: 4px; }
+QListWidget#attachments::item { padding: 0; border-bottom: 1px solid $border; }
+QTabWidget::pane { border: 0; padding: 12px 2px; }
+QTabBar::tab { padding: 10px 22px; background: $tab; color: $text; }
+QTabBar::tab:selected { background: $surface; }
+QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }
+QCheckBox, QRadioButton { spacing: 7px; }
+QStatusBar { background: $statusbar; }
+QMenuBar { background: $menubar; padding: 3px 8px; border-bottom: 1px solid $border; }
+QMenuBar::item { padding: 6px 12px; border-radius: 6px; background: transparent; }
+QMenuBar::item:selected { background: $accent_soft; }
+QMenu { background: $menu; border: 1px solid $border_strong; padding: 6px; }
+QMenu::item { padding: 8px 28px 8px 16px; border-radius: 6px; }
+QMenu::item:selected { background: $accent_soft; color: $heading; }
+QMenu::item:disabled { color: $disabled_text; }
+QMenu::icon { left: 10px; }
+QMenu::indicator { left: 11px; width: 14px; height: 14px; }
+QMenu::separator { height: 1px; background: $border; margin: 5px 8px; }
+QComboBox#modelSelector { padding-right: 36px; }
+QComboBox#modelSelector::drop-down { width: 32px; background: $inset;
+    border-left: 1px solid $border_strong; border-top-right-radius: 4px; border-bottom-right-radius: 4px; }
+QComboBox#modelSelector::down-arrow { image: none; }
+QWidget#devicePanel { background: $window; color: $text; }
+QWidget#devicePanel QLabel { color: $text; font-size: 13px; }
+QWidget#devicePanel QPushButton { padding: 8px 12px; border: 1px solid $border_strong; border-radius: 5px; background: $surface; color: $accent_text; }
+QWidget#devicePanel QPushButton#pair { background: $accent; color: $on_accent; }
+QWidget#devicePanel QTableWidget, QWidget#devicePanel QTextEdit { background: $surface; border: 1px solid $border; border-radius: 5px; color: $text; }
+QHeaderView::section { background: $tab; color: $text; border: 0; padding: 6px; }
+""")
+
+
+def qss(colours=None):
+    return QSS.substitute(colours or palette())
+
+
+def web_variables(value=None):
+    """The same theme for the phone page, as CSS custom properties."""
+    colours = palette(value)
+    dark = colours["mode"] == "dark"
+    return {"--canvas": colours["window"], "--rail": colours["accent_soft"], "--ink": colours["text"], "--heading": colours["heading"],
+            "--blue": colours["accent"], "--blue-dark": colours["accent_hover"], "--line": colours["border"], "--muted": colours["muted"],
+            "--reply": colours["terminal_bg"], "--white": colours["surface"], "--inset": colours["inset"],
+            "--on-accent": colours["on_accent"], "--accent-text": colours["accent_text"],
+            "--danger": "#F0A0A0" if dark else "#A43232", "--success": "#7FD6B0" if dark else "#20735E"}

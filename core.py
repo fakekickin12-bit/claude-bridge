@@ -426,7 +426,9 @@ def defaults():
             # Offline voice input: paths to a local whisper.cpp program and model.
             "voice": {"binary": "", "model": "", "language": "zh"},
             # Optional second cockpit target: a remote Windows host reached by SSH.
-            "windows": {"host": ""}}
+            "windows": {"host": ""},
+            # Appearance: "light" (white menus) or "dark", and the accent colour.
+            "theme": {"mode": "light", "accent": "#2466AE"}}
 
 
 def mobile_settings(data_dir=None):

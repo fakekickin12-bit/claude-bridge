@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QEvent, QObject, QRectF, QRunnable, QSignalBlocker, QThreadPool, QTimer, Qt, Signal, QUrl
-from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QPainter, QPalette, QPen, QPixmap, QShortcut
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
@@ -25,60 +25,15 @@ from media import build_bundle, check_cancel, compose_prompt, discard_bundle, ki
 from drafts import DraftStore, history_references, new_draft_id
 import brand
 import notify
+import theme
 import voice
 from desktop_link import WindowsHost, host_name
 from device_auth import pairing_url
 from reply_translations import IncrementalReply, ReplyCache, translation_key, translation_revision
 
-STYLE = """
-QWidget { color: #192E47; font-family: 'Microsoft YaHei UI'; font-size: 13px; }
-QMainWindow, QDialog { background: #E9EFF6; }
-QFrame#appbar { background: #FFFFFF; border-bottom: 1px solid #D3DEEA; }
-QLabel#brand { font-size: 22px; font-weight: 700; color: #173D68; }
-QLabel#subtitle, QLabel#muted { color: #60758C; }
-QLabel#muted[attention="true"] { color: #956600; background: #FFF2BD; padding: 3px 5px; border-radius: 4px; font-weight: 600; }
-QLabel#section { font-size: 16px; font-weight: 600; }
-QLabel#badge { background: #D6E5F7; color: #285B91; padding: 6px 14px; border-radius: 14px; font-weight: 600; }
-QLabel#badge[tone="busy"] { background: #2466AE; color: white; }
-QLabel#badge[tone="good"] { background: #D5F0E3; color: #17694C; }
-QLabel#badge[tone="warn"] { background: #FFE9A8; color: #7A5200; }
-QLabel#newReply { background: #FFD24A; color: #17355A; padding: 3px 10px; border-radius: 10px; font-weight: 700; }
-QPlainTextEdit { background: #F6F9FC; border: 1px solid #D3DEEA; border-radius: 8px;
-    padding: 12px; selection-background-color: #BCD7FA; }
-QPlainTextEdit:focus { background: #FFFFFF; border: 1px solid #3577C6; }
-QPlainTextEdit#terminal { background: #172F48; color: #D6E7F8; font-family: Consolas; font-size: 14px; }
-QSplitter#conversationSplitter::handle:vertical { background: transparent; border-radius: 3px; margin: 2px 0; }
-QSplitter#conversationSplitter::handle:vertical:hover { background: #B9CDE4; }
-QLineEdit, QComboBox { background: #FFFFFF; border: 1px solid #BDCCDE; border-radius: 5px;
-    padding: 7px 9px; min-height: 20px; }
-QComboBox::drop-down { width: 24px; border: 0; }
-QPushButton { background: #FAFCFF; border: 1px solid #BCCBDE; border-radius: 6px;
-    padding: 9px 15px; font-weight: 500; }
-QPushButton:hover { background: #E4EEFB; border-color: #759BC9; }
-QPushButton:pressed { background: #C9DFF8; }
-QPushButton#primary { background: #2466AE; color: white; border-color: #2466AE; font-weight: 600; }
-QPushButton#primary:hover { background: #1C5797; }
-QPushButton#replyTranslate:checked { background: #2466AE; color: white; border-color: #2466AE; }
-QPushButton:disabled { color: #9CACBD; background: #E5EBF2; border-color: #D0DAE5; }
-QListWidget { background: transparent; border: 0; outline: 0; }
-QListWidget::item { padding: 11px 7px; border-bottom: 1px solid #CDD9E6; }
-QListWidget::item:selected { background: #C5D9F0; color: #173D68; border-radius: 4px; }
-QTabWidget::pane { border: 0; padding: 12px 2px; }
-QTabBar::tab { padding: 10px 22px; background: #DFE8F2; }
-QTabBar::tab:selected { background: #FFFFFF; }
-QCheckBox { spacing: 7px; }
-QStatusBar { background: #DDE7F1; }
-QMenuBar { background: #F7FAFD; padding: 3px 8px; border-bottom: 1px solid #D3DEEA; }
-QMenuBar::item { padding: 6px 12px; border-radius: 6px; }
-QMenuBar::item:selected { background: #DCE8F6; }
-QMenu { background: #FFFFFF; border: 1px solid #C3D1E1; padding: 6px; }
-QMenu::item { padding: 8px 28px 8px 16px; border-radius: 6px; }
-QMenu::item:selected { background: #DCE8F6; color: #173D68; }
-QMenu::item:disabled { color: #8798AB; }
-QMenu::icon { left: 10px; }
-QMenu::indicator { left: 11px; width: 14px; height: 14px; }
-QMenu::separator { height: 1px; background: #E1E9F2; margin: 5px 8px; }
-"""
+# The colours in use. Light with white menus by default; see theme.py for dark and custom accents.
+PALETTE = theme.palette()
+STYLE = theme.qss(PALETTE)
 
 REPLY_READ_TIMEOUT = 60
 WINDOW_TITLE = "Claude Bridge · 中文指令直达 Ubuntu"
@@ -110,7 +65,8 @@ def button(text, callback, primary=False, glyph=None):
     if primary:
         widget.setObjectName("primary")
     if glyph:
-        widget.setIcon(line_icon(glyph, "#FFFFFF" if primary else "#285B91"))
+        widget.setIcon(line_icon(glyph, PALETTE["on_accent"] if primary else None))
+        widget.setProperty("glyph", glyph)
     widget.clicked.connect(callback)
     return widget
 
@@ -148,10 +104,26 @@ class StatusBadge(QLabel):
             self.style().polish(self)
 
 
-def line_icon(name, colour="#285B91"):
-    """One of the shared line icons, also in the grey used for disabled menu entries."""
+def use_theme(colours):
+    """Apply one palette to the whole application: the stylesheet, and the colours of natively drawn parts."""
+    application = QApplication.instance()
+    native = QPalette()
+    roles = QPalette.ColorRole
+    for role, key in ((roles.Window, "window"), (roles.WindowText, "text"), (roles.Base, "surface"), (roles.AlternateBase, "inset"),
+                      (roles.Text, "text"), (roles.Button, "control"), (roles.ButtonText, "text"), (roles.ToolTipBase, "menu"),
+                      (roles.ToolTipText, "text"), (roles.Highlight, "accent"), (roles.HighlightedText, "on_accent"),
+                      (roles.PlaceholderText, "muted"), (roles.Link, "accent_text")):
+        native.setColor(role, QColor(colours[key]))
+    for role in (roles.Text, roles.WindowText, roles.ButtonText):
+        native.setColor(QPalette.ColorGroup.Disabled, role, QColor(colours["disabled_text"]))
+    application.setPalette(native)
+    application.setStyleSheet(theme.qss(colours))
+
+
+def line_icon(name, colour=None):
+    """One of the shared line icons in the theme's colour, also in the grey used for disabled entries."""
     result = QIcon()
-    for mode, tint in ((QIcon.Mode.Normal, colour), (QIcon.Mode.Disabled, "#9CACBD")):
+    for mode, tint in ((QIcon.Mode.Normal, colour or PALETTE["accent_text"]), (QIcon.Mode.Disabled, PALETTE["disabled_text"])):
         renderer = QSvgRenderer(QByteArray(brand.line_icon_svg(name, tint).encode("utf-8")))
         for size in (16, 20, 24, 32, 40):
             image = QPixmap(size, size)
@@ -181,11 +153,12 @@ class Card(QFrame):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
         area = QRectF(self.rect()).adjusted(self.EDGE, self.EDGE - 2, -self.EDGE, -self.EDGE)
+        red, green, blue = (int(value) for value in PALETTE["shadow"].split(","))
         for spread, alpha in ((6, 5), (4, 8), (2, 12), (1, 16)):
-            painter.setBrush(QColor(23, 61, 104, alpha))
+            painter.setBrush(QColor(red, green, blue, min(255, int(alpha * float(PALETTE["shadow_strength"])))))
             painter.drawRoundedRect(area.adjusted(-spread, -spread + 2, spread, spread + 2), 12 + spread, 12 + spread)
-        painter.setPen(QPen(QColor("#D3DEEA"), 1))
-        painter.setBrush(QColor("#FFFFFF"))
+        painter.setPen(QPen(QColor(PALETTE["border"]), 1))
+        painter.setBrush(QColor(PALETTE["surface"]))
         painter.drawRoundedRect(area, 12, 12)
         painter.end()
 
@@ -292,12 +265,6 @@ class ModelSelector(QComboBox):
         self.setMaxVisibleItems(12)
         self.setAccessibleName("翻译模型")
         self.setToolTip("点击右侧箭头选择已读取的模型，也可直接输入模型名。")
-        self.setStyleSheet("""
-            QComboBox#modelSelector { padding-right: 36px; }
-            QComboBox#modelSelector::drop-down { width: 32px; background: #EDF3FA;
-                border-left: 1px solid #BDCCDE; border-top-right-radius: 4px; border-bottom-right-radius: 4px; }
-            QComboBox#modelSelector::down-arrow { image: none; }
-        """)
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -308,7 +275,7 @@ class ModelSelector(QComboBox):
         center = arrow.center()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(QColor("#285B91" if self.isEnabled() else "#9CACBD"), 2,
+        painter.setPen(QPen(QColor(PALETTE["accent_text"] if self.isEnabled() else PALETTE["disabled_text"]), 2,
                             Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         painter.drawLine(center.x() - 5, center.y() - 2, center.x(), center.y() + 3)
         painter.drawLine(center.x(), center.y() + 3, center.x() + 5, center.y() - 2)
@@ -446,7 +413,41 @@ class Settings(QDialog):
                                 "也可以把两者直接放进数据目录下的 voice 文件夹，路径留空即可。模型越大越准，也越慢。", "muted", True))
         voice_form.addRow(label("手机 / iPad 网页的语音输入使用同一套本机程序；修改后请重启手机后台。", "muted", True))
         tabs.addTab(voice_tab, "语音输入")
-        tabs.setCurrentIndex({"api": 0, "ssh": 1, "devices": 2, "voice": 3}.get(section, 0))
+        look = QWidget()
+        look_form = QFormLayout(look)
+        look_form.setSpacing(14)
+        saved_theme = theme.settings(self.config.get("theme"))
+        self.theme_mode = QComboBox()
+        self.theme_mode.setAccessibleName("界面模式")
+        for mode, title in theme.MODES.items():
+            self.theme_mode.addItem(title, mode)
+        self.theme_mode.setCurrentIndex(max(0, self.theme_mode.findData(saved_theme["mode"])))
+        look_form.addRow("界面模式", self.theme_mode)
+        self.theme_accent = saved_theme["accent"]
+        swatches = QHBoxLayout()
+        swatches.setSpacing(8)
+        self.accent_buttons = {}
+        for title, colour in theme.ACCENTS.items():
+            swatch = QPushButton()
+            swatch.setObjectName("swatch")
+            swatch.setToolTip(f"{title} {colour}")
+            swatch.setAccessibleName("主题色 " + title)
+            swatch.setStyleSheet(f"background: {colour}; border: 1px solid {colour};")
+            swatch.clicked.connect(lambda checked=False, colour=colour: self.choose_accent(colour))
+            self.accent_buttons[colour] = swatch
+            swatches.addWidget(swatch)
+        swatches.addWidget(button("自定义颜色…", self.pick_accent))
+        swatches.addStretch()
+        look_form.addRow("主题色", swatches)
+        self.accent_label = label("", "muted")
+        look_form.addRow("", self.accent_label)
+        look_form.addRow("", button("恢复默认外观", lambda: (self.theme_mode.setCurrentIndex(0), self.choose_accent(theme.DEFAULT_ACCENT))))
+        look_form.addRow(label("默认是浅色界面，菜单为白色。深色模式会同时调暗菜单、卡片和输入区；主题色用于按钮、选中项、图标和状态标记。"
+                               "任务栏的黄色新回复图标不随主题变化。保存设置后立即生效。", "muted", True))
+        look_form.addRow(label("手机 / iPad 网页在各自的浏览器里单独选择外观。", "muted", True))
+        tabs.addTab(look, "外观")
+        self.choose_accent(self.theme_accent)
+        tabs.setCurrentIndex({"api": 0, "ssh": 1, "devices": 2, "voice": 3, "appearance": 4}.get(section, 0))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存设置")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
@@ -462,6 +463,17 @@ class Settings(QDialog):
 
     def deactivate(self, _result):
         self.active_dialog = False
+
+    def choose_accent(self, colour):
+        self.theme_accent = theme.settings({"accent": colour})["accent"]
+        named = {value: title for title, value in theme.ACCENTS.items()}
+        self.accent_label.setText(f"当前主题色：{named.get(self.theme_accent, '自定义')} {self.theme_accent}")
+
+    def pick_accent(self):
+        from PySide6.QtWidgets import QColorDialog
+        colour = QColorDialog.getColor(QColor(self.theme_accent), self, "选择主题色")
+        if colour.isValid():
+            self.choose_accent(colour.name())
 
     def browse_voice(self, field, caption, pattern):
         path, _ = QFileDialog.getOpenFileName(self, caption, field.text().strip(), pattern)
@@ -682,6 +694,7 @@ class Settings(QDialog):
             SSH(self.config["ssh"])
             self.config["voice"] = {**{k: f.text().strip() for k, f in self.voice_fields.items()},
                                     "language": self.voice_language.currentData()}
+            self.config["theme"] = {"mode": self.theme_mode.currentData(), "accent": self.theme_accent}
             self.config["windows"] = {"host": self.windows_host.text().strip()}
             if self.config["windows"]["host"]:
                 host_name(self.config["windows"]["host"])
@@ -917,6 +930,9 @@ class Window(QMainWindow):
         self.resize(1420, 940)
         self.setMinimumSize(1080, 540)
         self.config = load_config()
+        global PALETTE
+        PALETTE = theme.palette(self.config.get("theme"))
+        self.tinted = []
         self.connection_configured = (DATA_DIR / "config.json").is_file()
         self.busy = False
         self.jobs = []
@@ -977,15 +993,24 @@ class Window(QMainWindow):
         self.settings_menu = self.menuBar().addMenu("设置")
         self.settings_actions = {}
         for section, title in [("api", "API / Codex 连接"), ("ssh", "Ubuntu / SSH"),
-                               ("devices", "手机 / iPad 配对"), ("voice", "语音输入")]:
+                               ("devices", "手机 / iPad 配对"), ("voice", "语音输入"), ("appearance", "外观 / 主题")]:
             action = self.settings_menu.addAction(title)
-            action.setIcon(line_icon({"api": "connection", "ssh": "terminal", "devices": "phone", "voice": "mic"}[section]))
+            action.setIcon(line_icon({"api": "connection", "ssh": "terminal", "devices": "phone", "voice": "mic",
+                                      "appearance": "contrast"}[section]))
+            action.setProperty("glyph", {"api": "connection", "ssh": "terminal", "devices": "phone", "voice": "mic",
+                                      "appearance": "contrast"}[section])
             action.triggered.connect(lambda checked=False, section=section: self.settings(section))
             self.settings_actions[section] = action
+        self.settings_menu.addSeparator()
+        self.dark_action = self.settings_menu.addAction("深色模式")
+        self.dark_action.setCheckable(True)
+        self.dark_action.setChecked(PALETTE["mode"] == "dark")
+        self.dark_action.triggered.connect(self.toggle_dark_mode)
         self.connection_menu = self.menuBar().addMenu("翻译连接")
         self.connection_status_action = self.connection_menu.addAction("")
         self.connection_status_action.setEnabled(False)
         self.connection_status_action.setIcon(line_icon("info"))
+        self.connection_status_action.setProperty("glyph", "info")
         self.connection_menu.addSeparator()
         self.connection_group = QActionGroup(self)
         self.connection_group.setExclusive(True)
@@ -993,11 +1018,13 @@ class Window(QMainWindow):
         self.connection_separator = self.connection_menu.addSeparator()
         self.manage_connections_action = self.connection_menu.addAction("管理 API / Codex 连接…")
         self.manage_connections_action.setIcon(line_icon("sliders"))
+        self.manage_connections_action.setProperty("glyph", "sliders")
         self.manage_connections_action.triggered.connect(lambda: self.settings("api"))
         self.ubuntu_menu = self.menuBar().addMenu("Ubuntu 客户端")
         self.target_action = self.ubuntu_menu.addAction("")
         self.target_action.setEnabled(False)
         self.target_action.setIcon(line_icon("info"))
+        self.target_action.setProperty("glyph", "info")
         self.ubuntu_menu.addSeparator()
         self.ubuntu_actions = {}
         for key, text, callback in [("match", "匹配当前对话", self.match_current),
@@ -1008,34 +1035,42 @@ class Window(QMainWindow):
             action = self.ubuntu_menu.addAction(text)
             action.setIcon(line_icon({"match": "target", "setup": "wrench", "probe": "pulse", "start": "window",
                                       "new": "chat-plus", "projects": "folder", "settings": "sliders"}[key]))
+            action.setProperty("glyph", {"match": "target", "setup": "wrench", "probe": "pulse", "start": "window",
+                                      "new": "chat-plus", "projects": "folder", "settings": "sliders"}[key])
             action.triggered.connect(callback)
             self.ubuntu_actions[key] = action
         self.utilities_menu = self.menuBar().addMenu("小工具")
         self.desktop_web_action = self.utilities_menu.addAction("Ubuntu 远程桌面…")
         self.desktop_web_action.setToolTip("在独立网页查看和触控 Ubuntu 当前桌面；浏览器需先登记设备。")
         self.desktop_web_action.setIcon(line_icon("monitor"))
+        self.desktop_web_action.setProperty("glyph", "monitor")
         self.desktop_web_action.triggered.connect(lambda: self.open_desktop_web())
         self.utilities_menu.addSeparator()
         self.windows_web_action = self.utilities_menu.addAction("Windows 远程桌面…")
         self.windows_web_action.setToolTip("在独立网页查看和触控远程 Windows 主机的当前桌面；浏览器需先登记设备。")
         self.windows_web_action.setIcon(line_icon("monitor-panes"))
+        self.windows_web_action.setProperty("glyph", "monitor-panes")
         self.windows_web_action.triggered.connect(lambda: self.open_desktop_web("windows"))
         self.windows_setup_action = self.utilities_menu.addAction("配置 Windows 主机")
         self.windows_setup_action.setToolTip("通过 SSH 在远程 Windows 主机安装或更新桌面助手。")
         self.windows_setup_action.setIcon(line_icon("wrench"))
+        self.windows_setup_action.setProperty("glyph", "wrench")
         self.windows_setup_action.triggered.connect(self.setup_windows_host)
         self.windows_probe_action = self.utilities_menu.addAction("测试 Windows 连接")
         self.windows_probe_action.setIcon(line_icon("pulse"))
+        self.windows_probe_action.setProperty("glyph", "pulse")
         self.windows_probe_action.triggered.connect(self.probe_windows_host)
         self.draft_menu = self.menuBar().addMenu("草稿")
         self.new_draft_action = self.draft_menu.addAction("新建草稿")
         self.new_draft_action.setToolTip("保留当前草稿，开始一份空白草稿。本机最多保留最近 10 份草稿。")
         self.new_draft_action.setIcon(line_icon("file-plus"))
+        self.new_draft_action.setProperty("glyph", "file-plus")
         self.new_draft_action.triggered.connect(self.new_draft)
         self.draft_menu.addSeparator()
         self.history_menu = self.menuBar().addMenu("发送记录")
         self.history_action = self.history_menu.addAction("查看发送记录…")
         self.history_action.setIcon(line_icon("history"))
+        self.history_action.setProperty("glyph", "history")
         self.history_action.triggered.connect(self.show_history_dialog)
         self.history_menu.addSeparator()
         self.history_menu.aboutToShow.connect(self.load_history)
@@ -1049,6 +1084,7 @@ class Window(QMainWindow):
         header = QHBoxLayout(appbar)
         header.setContentsMargins(28, 12, 28, 12)
         header.setSpacing(12)
+        use_theme(PALETTE)
         mark = QLabel()
         mark.setPixmap(icon().pixmap(44, 44))
         mark.setFixedSize(44, 44)
@@ -1099,6 +1135,7 @@ class Window(QMainWindow):
             if not english:
                 self.attach_button = QToolButton()
                 self.attach_button.setIcon(line_icon("paperclip"))
+                self.attach_button.setProperty("glyph", "paperclip")
                 self.attach_button.setToolTip("载入附件，也可直接拖入图片、视频或文件")
                 self.attach_button.setAccessibleName("载入附件")
                 self.attach_button.setFixedSize(30, 28)
@@ -1107,6 +1144,7 @@ class Window(QMainWindow):
                 self.voice_button = QToolButton()
                 self.voice_button.setText("语音")
                 self.voice_button.setIcon(line_icon("mic"))
+                self.voice_button.setProperty("glyph", "mic")
                 self.voice_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
                 self.voice_button.setToolTip("语音输入：点击开始录音，再点一次结束。在本机离线识别，文字追加到中文指令末尾。")
                 self.voice_button.setAccessibleName("语音输入")
@@ -1119,6 +1157,7 @@ class Window(QMainWindow):
                 self.copy_english_button = QToolButton()
                 self.copy_english_button.setText("复制")
                 self.copy_english_button.setIcon(line_icon("copy"))
+                self.copy_english_button.setProperty("glyph", "copy")
                 self.copy_english_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
                 self.copy_english_button.setToolTip("复制当前完整英文稿")
                 self.copy_english_button.setAccessibleName("复制英文稿")
@@ -1150,7 +1189,7 @@ class Window(QMainWindow):
         self.media_previews.setChecked(True)
         self.media_previews.setVisible(False)
         self.attachment_list = QListWidget()
-        self.attachment_list.setStyleSheet("QListWidget::item { padding: 0; border-bottom: 1px solid #CDDAE8; }")
+        self.attachment_list.setObjectName("attachments")
         self.attachment_list.setMaximumHeight(70)
         self.attachment_list.setMinimumHeight(42)
         self.attachment_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
@@ -1249,6 +1288,29 @@ class Window(QMainWindow):
         if self.reply_translate.isChecked():
             self.auto_refresh.setChecked(True)
             QTimer.singleShot(0, lambda: self.refresh(quiet=True) if self.reply_translate.isChecked() and not self.busy else None)
+
+    def toggle_dark_mode(self, checked):
+        self.config["theme"] = {**theme.settings(self.config.get("theme")), "mode": "dark" if checked else "light"}
+        save_config(self.config)
+        self.apply_theme()
+
+    def apply_theme(self):
+        """Repaint the whole interface in the saved theme: stylesheet, cards and every tinted icon."""
+        global PALETTE
+        PALETTE = theme.palette(self.config.get("theme"))
+        use_theme(PALETTE)
+        self.dark_action.setChecked(PALETTE["mode"] == "dark")
+        for target in self.findChildren(QPushButton) + self.findChildren(QToolButton) + self.menuBar().findChildren(QAction):
+            glyph = target.property("glyph")
+            if glyph:
+                target.setIcon(line_icon(glyph, PALETTE["on_accent"] if target.objectName() == "primary" else None))
+        self.draft_icon, self.sent_icon = line_icon("file-text"), line_icon("send")
+        for action in self.draft_actions:
+            action.setIcon(self.draft_icon)
+        for action in self.history_actions:
+            action.setIcon(self.sent_icon)
+        for card in self.findChildren(Card):
+            card.update()
 
     def save_layout(self):
         self.config["pane_sizes"] = self.body_splitter.sizes()
@@ -1774,6 +1836,7 @@ class Window(QMainWindow):
         dialog.resize(min(760, available.width() - 60), min(815, available.height() - 65))
         if dialog.exec():
             self.config = dialog.config
+            self.apply_theme()
             self.connection_configured = True
             self.update_summary()
             self.reply_failures.clear()

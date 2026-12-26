@@ -25,13 +25,7 @@ class DevicePanel(QWidget):
         super().__init__(parent)
         self.data_dir = Path(data_dir) if data_dir is not None else core.DATA_DIR
         self.setObjectName("devicePanel")
-        self.setStyleSheet("""
-            QWidget#devicePanel { background:#edf3f8; color:#163e66; }
-            QLabel { color:#163e66; font-size:13px; }
-            QPushButton { padding:8px 12px; border:1px solid #c4d5e7; border-radius:5px; background:white; color:#164b80; }
-            QPushButton#pair { background:#286db7; color:white; }
-            QTableWidget, QTextEdit { background:white; border:1px solid #c4d5e7; border-radius:5px; color:#173b5b; }
-        """)
+        # Colours come from the application theme (see theme.py), so the panel follows light and dark mode.
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(9)

@@ -5,6 +5,8 @@
   const storageKey = "claude-bridge.mobile.v1";
   const draftsKey = "claude-bridge.mobile.drafts.v1";
   const draftLimit = 10;
+  const themeKey = "claude-bridge.theme.v1";
+  const defaultAccent = "#286db7";
   const updateAttemptsKey = "claude-bridge.auto-update-targets.v1";
   const terminalStates = new Set(["translated", "pasted", "submitted", "failed", "unknown"]);
   const stateLabels = {
@@ -34,6 +36,7 @@
     sessionPicker: byId("session-picker"), session: byId("session-select"),
     enterSession: byId("enter-session-button"),
     desktopOpen: byId("desktop-open-button"), windowsDesktop: byId("windows-desktop-button"),
+    themeMode: byId("theme-mode"), themeAccent: byId("theme-accent"), themeReset: byId("theme-reset"),
     source: byId("source"), english: byId("english"), draftState: byId("draft-state"), copyEnglish: byId("english-copy-button"),
     draftSelect: byId("draft-select"), newDraft: byId("new-draft-button"), voice: byId("voice-button"),
     attach: byId("attach-button"), fileInput: byId("file-input"), attachments: byId("attachment-list"),
@@ -134,6 +137,50 @@
       return stored && typeof stored === "object" ? stored : {};
     } catch (_) {
       return {};
+    }
+  }
+
+  // Appearance is a choice of this browser: light (white) by default, dark, and an optional theme colour.
+  function readTheme() {
+    let saved = {};
+    try {
+      saved = JSON.parse(localStorage.getItem(themeKey) || "{}") || {};
+    } catch (_) {
+      saved = {};
+    }
+    return {mode: saved.mode === "dark" ? "dark" : "light",
+      accent: typeof saved.accent === "string" && /^#[0-9a-f]{6}$/i.test(saved.accent) ? saved.accent.toLowerCase() : defaultAccent};
+  }
+
+  function applyTheme(theme, save = false) {
+    const root = document.documentElement;
+    if (root?.style && root.dataset) {
+      if (theme.mode === "dark") root.dataset.theme = "dark";
+      else delete root.dataset.theme;
+      if (theme.accent === defaultAccent) {
+        delete root.dataset.accent;
+        root.style.removeProperty("--blue");
+        root.style.removeProperty("--on-accent");
+      } else {
+        // Dark text on a light theme colour, white text on a dark one.
+        const [red, green, blue] = [1, 3, 5].map(index => parseInt(theme.accent.slice(index, index + 2), 16) / 255)
+          .map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+        const luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+        root.dataset.accent = "custom";
+        root.style.setProperty("--blue", theme.accent);
+        root.style.setProperty("--on-accent", 1.05 / (luminance + 0.05) >= 3 ? "#ffffff" : "#10202f");
+      }
+      const bar = typeof document.querySelector === "function" ? document.querySelector('meta[name="theme-color"]') : null;
+      if (bar?.setAttribute) bar.setAttribute("content", theme.mode === "dark" ? "#0f1722" : "#edf3f8");
+    }
+    if (ui.themeMode) ui.themeMode.value = theme.mode;
+    if (ui.themeAccent) ui.themeAccent.value = theme.accent;
+    if (save) {
+      try {
+        localStorage.setItem(themeKey, JSON.stringify(theme));
+      } catch (_) {
+        // The look still applies to this visit.
+      }
     }
   }
 
@@ -1873,6 +1920,10 @@
   ui.autoEnter.addEventListener("change", saveDraft);
   ui.draftSelect?.addEventListener("change", () => openDraft(ui.draftSelect.value));
   ui.newDraft?.addEventListener("click", newDraft);
+  ui.themeMode?.addEventListener("change", () => applyTheme({...readTheme(), mode: ui.themeMode.value === "dark" ? "dark" : "light"}, true));
+  ui.themeAccent?.addEventListener("input", () => applyTheme({...readTheme(), accent: ui.themeAccent.value}, true));
+  ui.themeAccent?.addEventListener("change", () => applyTheme({...readTheme(), accent: ui.themeAccent.value}, true));
+  ui.themeReset?.addEventListener("click", () => applyTheme({mode: "light", accent: defaultAccent}, true));
   ui.voice?.addEventListener("click", toggleVoice);
   ui.profile.addEventListener("change", () => {
     selectedProfile = ui.profile.value;
@@ -1989,6 +2040,7 @@
     }
   });
 
+  applyTheme(readTheme());
   readPairingCodeFromUrl();
   restoreDraft();
   renderControls();
