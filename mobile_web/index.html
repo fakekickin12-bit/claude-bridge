@@ -17,6 +17,19 @@
     <symbol id="paperclip" viewBox="0 0 24 24"><path d="m8.5 12.5 6.6-6.6a3.2 3.2 0 0 1 4.5 4.5l-9.2 9.2a5.2 5.2 0 0 1-7.3-7.3l9.2-9.2a2.2 2.2 0 0 1 3.1 3.1l-9.2 9.2a.9.9 0 0 0 1.3 1.3l7.9-7.9"/></symbol>
     <symbol id="refresh-icon" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5M5.6 7a7.5 7.5 0 0 1 12-2L20 8M4 16l2.4 3a7.5 7.5 0 0 0 12-2"/></symbol>
     <symbol id="close-icon" viewBox="0 0 24 24"><path d="m7 7 10 10M17 7 7 17"/></symbol>
+    <symbol id="i-chat-plus" viewBox="0 0 24 24"><path d="M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-7l-4 3.5V16H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1ZM12 8v5M9.5 10.5h5"/></symbol>
+    <symbol id="i-target" viewBox="0 0 24 24"><path d="M12 6a6 6 0 1 0 0 12a6 6 0 0 0 0-12ZM12 2v4M12 18v4M2 12h4M18 12h4M12 12h.01"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z"/></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24"><path d="M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1ZM8.5 21h7M12 17v4"/></symbol>
+    <symbol id="i-monitor-panes" viewBox="0 0 24 24"><path d="M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1ZM8.5 21h7M12 17v4M12 8v6M8 11h8"/></symbol>
+    <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M4 20l1-4.2L16.3 4.6a2.1 2.1 0 0 1 3 3L8.1 19 4 20ZM14.3 6.6l3 3"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-7l-4 3.5V16H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1ZM8 9h8M8 12h5"/></symbol>
+    <symbol id="i-history" viewBox="0 0 24 24"><path d="M4.5 12a7.5 7.5 0 1 0 2.4-5.5M4 4v4h4M12 8v4.5l3 1.5"/></symbol>
+    <symbol id="i-translate" viewBox="0 0 24 24"><path d="M4 6h9M8.5 4v2M11 6c-.6 3.6-3 6.4-6.5 8M6.5 10c1 2 2.8 3.6 5 4.4M13 20l4-9 4 9M14.3 17h5.4"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M21 3 10.5 13.5M21 3l-6.5 18-4-7.5L3 9.5Z"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 9h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V10a1 1 0 0 1 1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15ZM10 20.5a2.2 2.2 0 0 0 4 0"/></symbol>
+    <symbol id="i-file-plus" viewBox="0 0 24 24"><path d="M7 3h7l4 4v13a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1ZM14 3v4h4M12 11v6M9 14h6"/></symbol>
     <symbol id="mic-icon" viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3ZM5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M8.5 21h7"/></symbol>
   </svg>
 
@@ -53,12 +66,12 @@
         <p id="target-title" class="target-title">正在读取目标会话</p>
         <p id="target-detail" class="muted"></p>
       </div>
-      <button id="new-button" type="button" class="secondary new-button">新建对话</button>
+      <button id="new-button" type="button" class="secondary new-button"><svg class="button-icon" aria-hidden="true"><use href="#i-chat-plus"/></svg>新建对话</button>
       <div class="project-navigation" role="group" aria-label="Ubuntu 项目与会话">
-        <button id="match-current-button" type="button" class="secondary" title="读取 Ubuntu 当前打开的 Claude Code 会话和当前任务回复，保留草稿与附件">匹配当前对话</button>
-        <button id="projects-button" type="button" class="secondary" aria-controls="projects-panel" aria-expanded="false">切换项目</button>
-        <button id="desktop-open-button" type="button" class="secondary" title="在独立页面查看和操作 Ubuntu 当前桌面">Ubuntu 桌面</button>
-        <button id="windows-desktop-button" type="button" class="secondary" title="在独立页面查看和操作远程 Windows 主机的当前桌面" hidden>Windows 桌面</button>
+        <button id="match-current-button" type="button" class="secondary" title="读取 Ubuntu 当前打开的 Claude Code 会话和当前任务回复，保留草稿与附件"><svg class="button-icon" aria-hidden="true"><use href="#i-target"/></svg>匹配当前对话</button>
+        <button id="projects-button" type="button" class="secondary" aria-controls="projects-panel" aria-expanded="false"><svg class="button-icon" aria-hidden="true"><use href="#i-folder"/></svg>切换项目</button>
+        <button id="desktop-open-button" type="button" class="secondary" title="在独立页面查看和操作 Ubuntu 当前桌面"><svg class="button-icon" aria-hidden="true"><use href="#i-monitor"/></svg>Ubuntu 桌面</button>
+        <button id="windows-desktop-button" type="button" class="secondary" title="在独立页面查看和操作远程 Windows 主机的当前桌面" hidden><svg class="button-icon" aria-hidden="true"><use href="#i-monitor-panes"/></svg>Windows 桌面</button>
         <section id="projects-panel" class="projects-panel" aria-label="选择项目与会话" hidden>
           <div class="projects-toolbar"><p id="projects-status" class="muted" role="status"></p><button id="projects-refresh-button" type="button" class="text-button">刷新项目</button></div>
           <label for="project-select">项目</label>
@@ -73,9 +86,9 @@
     </section>
 
     <nav class="mobile-tabs" aria-label="工作区" role="tablist">
-      <button type="button" role="tab" data-tab="compose" aria-controls="compose-panel" aria-selected="true">写指令</button>
-      <button type="button" role="tab" data-tab="reply" aria-controls="reply-panel" aria-selected="false">Claude 回复<span id="reply-new" class="new-dot" hidden></span></button>
-      <button type="button" role="tab" data-tab="history" aria-controls="history-panel" aria-selected="false">发送记录</button>
+      <button type="button" role="tab" data-tab="compose" aria-controls="compose-panel" aria-selected="true"><svg class="button-icon" aria-hidden="true"><use href="#i-pencil"/></svg>写指令</button>
+      <button type="button" role="tab" data-tab="reply" aria-controls="reply-panel" aria-selected="false"><svg class="button-icon" aria-hidden="true"><use href="#i-chat"/></svg>Claude 回复<span id="reply-new" class="new-dot" hidden></span></button>
+      <button type="button" role="tab" data-tab="history" aria-controls="history-panel" aria-selected="false"><svg class="button-icon" aria-hidden="true"><use href="#i-history"/></svg>发送记录</button>
     </nav>
 
     <section id="update-banner" class="update-banner" role="status" hidden>
@@ -93,7 +106,7 @@
         <div class="draft-bar">
           <label for="draft-select" class="field-label">最近草稿</label>
           <select id="draft-select" title="此浏览器最多保留最近 10 份草稿，更早的草稿和它们的附件副本会被清理"><option value="">当前草稿</option></select>
-          <button id="new-draft-button" type="button" class="text-button" title="保留当前草稿，开始一份空白草稿">新建草稿</button>
+          <button id="new-draft-button" type="button" class="text-button" title="保留当前草稿，开始一份空白草稿"><svg class="button-icon" aria-hidden="true"><use href="#i-file-plus"/></svg>新建草稿</button>
         </div>
         <div class="editor-grid">
           <div class="editor-field">
@@ -101,7 +114,7 @@
             <textarea id="source" placeholder="输入要交给 Ubuntu Claude 的指令" spellcheck="false"></textarea>
           </div>
           <div class="editor-field">
-            <div class="editor-heading"><label for="english">交给 Claude 的英文稿</label><span id="draft-state" class="draft-state"></span><button id="english-copy-button" type="button" class="copy-button" title="复制完整英文稿" disabled>复制</button></div>
+            <div class="editor-heading"><label for="english">交给 Claude 的英文稿</label><span id="draft-state" class="draft-state"></span><button id="english-copy-button" type="button" class="copy-button" title="复制完整英文稿" disabled><svg class="button-icon" aria-hidden="true"><use href="#i-copy"/></svg>复制</button></div>
             <textarea id="english" placeholder="翻译结果会显示在这里，也可以直接编辑英文稿" lang="en" spellcheck="false"></textarea>
           </div>
         </div>
@@ -110,14 +123,14 @@
         <ul id="attachment-list" class="attachment-list" aria-label="本次附件"></ul>
         <p id="attachment-hint" class="attachment-hint muted" hidden></p>
         <div class="compose-actions">
-          <div class="send-buttons"><button id="translate-button" type="button" class="secondary">仅翻译</button><button id="send-button" type="button" class="secondary">发送英文稿</button><button id="translate-send-button" type="button" class="primary">翻译并发送</button></div>
+          <div class="send-buttons"><button id="translate-button" type="button" class="secondary"><svg class="button-icon" aria-hidden="true"><use href="#i-translate"/></svg>仅翻译</button><button id="send-button" type="button" class="secondary"><svg class="button-icon" aria-hidden="true"><use href="#i-send"/></svg>发送英文稿</button><button id="translate-send-button" type="button" class="primary"><svg class="button-icon" aria-hidden="true"><use href="#i-send"/></svg>翻译并发送</button></div>
           <label class="checkbox-label"><input id="auto-enter" type="checkbox" checked><span>载入后自动发送</span></label>
         </div>
         <div id="job-status" class="job-status" role="status" hidden><span id="job-spinner" class="spinner" aria-hidden="true"></span><div><strong id="job-title"></strong><p id="job-detail"></p><button id="checked-ubuntu-button" type="button" class="text-button" hidden>已查看 Ubuntu，继续编辑</button></div></div>
       </section>
 
       <section id="reply-panel" class="reply-panel" aria-label="Claude 回复">
-        <div class="panel-heading"><h2 id="reply-heading">Claude 回复</h2><div class="reply-actions"><button id="reply-sound-button" type="button" class="toggle-button" aria-pressed="true" title="读到新的回复或 Claude 等待你选择时响一声；页面不在前台时标题和图标同时变为黄色提示">提示音</button><button id="translate-reply-button" type="button" class="toggle-button" aria-pressed="false" title="开启后使用当前翻译连接的额度">自动翻译</button><button id="refresh-button" type="button" class="icon-button" aria-label="刷新回复" title="刷新回复"><svg><use href="#refresh-icon"/></svg></button></div></div>
+        <div class="panel-heading"><h2 id="reply-heading">Claude 回复</h2><div class="reply-actions"><button id="reply-sound-button" type="button" class="toggle-button" aria-pressed="true" title="读到新的回复或 Claude 等待你选择时响一声；页面不在前台时标题和图标同时变为黄色提示"><svg class="button-icon" aria-hidden="true"><use href="#i-bell"/></svg>提示音</button><button id="translate-reply-button" type="button" class="toggle-button" aria-pressed="false" title="开启后使用当前翻译连接的额度">自动翻译</button><button id="refresh-button" type="button" class="icon-button" aria-label="刷新回复" title="刷新回复"><svg><use href="#refresh-icon"/></svg></button></div></div>
         <p id="reply-status" class="reply-status muted" aria-live="polite"></p>
         <div class="reply-body" tabindex="0"><pre id="reply-text"></pre><p id="reply-empty" class="reply-empty">当前任务的回复内容会显示在这里。</p></div>
         <div class="reply-foot"><span id="reply-updated" class="muted"></span><span class="muted">每 5 秒刷新</span></div>

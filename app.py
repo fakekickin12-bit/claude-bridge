@@ -32,7 +32,8 @@ from reply_translations import IncrementalReply, ReplyCache, translation_key, tr
 
 STYLE = """
 QWidget { color: #192E47; font-family: 'Microsoft YaHei UI'; font-size: 13px; }
-QMainWindow, QDialog { background: #EDF2F7; }
+QMainWindow, QDialog { background: #E9EFF6; }
+QFrame#appbar { background: #FFFFFF; border-bottom: 1px solid #D3DEEA; }
 QLabel#brand { font-size: 22px; font-weight: 700; color: #173D68; }
 QLabel#subtitle, QLabel#muted { color: #60758C; }
 QLabel#muted[attention="true"] { color: #956600; background: #FFF2BD; padding: 3px 5px; border-radius: 4px; font-weight: 600; }
@@ -42,12 +43,12 @@ QLabel#badge[tone="busy"] { background: #2466AE; color: white; }
 QLabel#badge[tone="good"] { background: #D5F0E3; color: #17694C; }
 QLabel#badge[tone="warn"] { background: #FFE9A8; color: #7A5200; }
 QLabel#newReply { background: #FFD24A; color: #17355A; padding: 3px 10px; border-radius: 10px; font-weight: 700; }
-QPlainTextEdit { background: white; border: 1px solid #CAD7E5; border-radius: 7px;
+QPlainTextEdit { background: #F6F9FC; border: 1px solid #D3DEEA; border-radius: 8px;
     padding: 12px; selection-background-color: #BCD7FA; }
-QPlainTextEdit:focus { border: 1px solid #3577C6; }
+QPlainTextEdit:focus { background: #FFFFFF; border: 1px solid #3577C6; }
 QPlainTextEdit#terminal { background: #172F48; color: #D6E7F8; font-family: Consolas; font-size: 14px; }
-QSplitter#conversationSplitter::handle:vertical { background: #DCE6F1; border-radius: 2px; margin: 3px 0; }
-QSplitter#conversationSplitter::handle:vertical:hover { background: #9DB9DA; }
+QSplitter#conversationSplitter::handle:vertical { background: transparent; border-radius: 3px; margin: 2px 0; }
+QSplitter#conversationSplitter::handle:vertical:hover { background: #B9CDE4; }
 QLineEdit, QComboBox { background: #FFFFFF; border: 1px solid #BDCCDE; border-radius: 5px;
     padding: 7px 9px; min-height: 20px; }
 QComboBox::drop-down { width: 24px; border: 0; }
@@ -67,11 +68,16 @@ QTabBar::tab { padding: 10px 22px; background: #DFE8F2; }
 QTabBar::tab:selected { background: #FFFFFF; }
 QCheckBox { spacing: 7px; }
 QStatusBar { background: #DDE7F1; }
-QMenuBar { background: #E2EAF3; padding: 2px 5px; }
-QMenuBar::item { padding: 5px 12px; }
-QMenuBar::item:selected, QMenu::item:selected { background: #C5D9F0; }
-QMenu { background: #FAFCFF; border: 1px solid #BCCBDE; }
-QMenu::item { padding: 8px 24px; }
+QMenuBar { background: #F7FAFD; padding: 3px 8px; border-bottom: 1px solid #D3DEEA; }
+QMenuBar::item { padding: 6px 12px; border-radius: 6px; }
+QMenuBar::item:selected { background: #DCE8F6; }
+QMenu { background: #FFFFFF; border: 1px solid #C3D1E1; padding: 6px; }
+QMenu::item { padding: 8px 28px 8px 16px; border-radius: 6px; }
+QMenu::item:selected { background: #DCE8F6; color: #173D68; }
+QMenu::item:disabled { color: #8798AB; }
+QMenu::icon { left: 10px; }
+QMenu::indicator { left: 11px; width: 14px; height: 14px; }
+QMenu::separator { height: 1px; background: #E1E9F2; margin: 5px 8px; }
 """
 
 REPLY_READ_TIMEOUT = 60
@@ -99,10 +105,12 @@ def confirmed_delivery(receipt, identity, enter):
     return None
 
 
-def button(text, callback, primary=False):
+def button(text, callback, primary=False, glyph=None):
     widget = QPushButton(text)
     if primary:
         widget.setObjectName("primary")
+    if glyph:
+        widget.setIcon(line_icon(glyph, "#FFFFFF" if primary else "#285B91"))
     widget.clicked.connect(callback)
     return widget
 
@@ -140,26 +148,46 @@ class StatusBadge(QLabel):
             self.style().polish(self)
 
 
-def attachment_icon():
-    image = QPixmap(24, 24)
-    image.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(image)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(QPen(QColor("#285B91"), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-    from PySide6.QtGui import QPainterPath
-    path = QPainterPath()
-    path.moveTo(9, 13)
-    path.lineTo(15, 7)
-    path.cubicTo(18, 4, 22, 8, 19, 11)
-    path.lineTo(10, 20)
-    path.cubicTo(5, 25, -1, 18, 4, 13)
-    path.lineTo(13, 4)
-    path.cubicTo(18, -1, 25, 6, 20, 11)
-    painter.translate(1, 0)
-    painter.scale(.85, .85)
-    painter.drawPath(path)
-    painter.end()
-    return QIcon(image)
+def line_icon(name, colour="#285B91"):
+    """One of the shared line icons, also in the grey used for disabled menu entries."""
+    result = QIcon()
+    for mode, tint in ((QIcon.Mode.Normal, colour), (QIcon.Mode.Disabled, "#9CACBD")):
+        renderer = QSvgRenderer(QByteArray(brand.line_icon_svg(name, tint).encode("utf-8")))
+        for size in (16, 20, 24, 32, 40):
+            image = QPixmap(size, size)
+            image.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(image)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            renderer.render(painter, QRectF(0, 0, size, size))
+            painter.end()
+            result.addPixmap(image, mode)
+    return result
+
+
+class Card(QFrame):
+    """A raised white surface on the window background: the middle layer of the interface.
+
+    The soft shadow is painted here rather than with a graphics effect, which
+    would redraw every editor inside the card through an off-screen image.
+    """
+    EDGE = 6
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("card")
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        area = QRectF(self.rect()).adjusted(self.EDGE, self.EDGE - 2, -self.EDGE, -self.EDGE)
+        for spread, alpha in ((6, 5), (4, 8), (2, 12), (1, 16)):
+            painter.setBrush(QColor(23, 61, 104, alpha))
+            painter.drawRoundedRect(area.adjusted(-spread, -spread + 2, spread, spread + 2), 12 + spread, 12 + spread)
+        painter.setPen(QPen(QColor("#D3DEEA"), 1))
+        painter.setBrush(QColor("#FFFFFF"))
+        painter.drawRoundedRect(area, 12, 12)
+        painter.end()
 
 
 class Signals(QObject):
@@ -898,6 +926,7 @@ class Window(QMainWindow):
         self.draft_actions = []
         self.draft_empty_action = None
         self.draft_menu_signature = None
+        self.draft_icon, self.sent_icon = line_icon("file-text"), line_icon("send")
         self.last_fingerprint = None
         self.pending_deliveries = {}
         self.resolved_deliveries = set()
@@ -950,21 +979,25 @@ class Window(QMainWindow):
         for section, title in [("api", "API / Codex 连接"), ("ssh", "Ubuntu / SSH"),
                                ("devices", "手机 / iPad 配对"), ("voice", "语音输入")]:
             action = self.settings_menu.addAction(title)
+            action.setIcon(line_icon({"api": "connection", "ssh": "terminal", "devices": "phone", "voice": "mic"}[section]))
             action.triggered.connect(lambda checked=False, section=section: self.settings(section))
             self.settings_actions[section] = action
         self.connection_menu = self.menuBar().addMenu("翻译连接")
         self.connection_status_action = self.connection_menu.addAction("")
         self.connection_status_action.setEnabled(False)
+        self.connection_status_action.setIcon(line_icon("info"))
         self.connection_menu.addSeparator()
         self.connection_group = QActionGroup(self)
         self.connection_group.setExclusive(True)
         self.connection_actions = {}
         self.connection_separator = self.connection_menu.addSeparator()
         self.manage_connections_action = self.connection_menu.addAction("管理 API / Codex 连接…")
+        self.manage_connections_action.setIcon(line_icon("sliders"))
         self.manage_connections_action.triggered.connect(lambda: self.settings("api"))
         self.ubuntu_menu = self.menuBar().addMenu("Ubuntu 客户端")
         self.target_action = self.ubuntu_menu.addAction("")
         self.target_action.setEnabled(False)
+        self.target_action.setIcon(line_icon("info"))
         self.ubuntu_menu.addSeparator()
         self.ubuntu_actions = {}
         for key, text, callback in [("match", "匹配当前对话", self.match_current),
@@ -973,37 +1006,48 @@ class Window(QMainWindow):
                                     ("projects", "切换项目…", self.pick_project),
                                     ("settings", "Ubuntu / SSH 设置…", lambda: self.settings("ssh"))]:
             action = self.ubuntu_menu.addAction(text)
+            action.setIcon(line_icon({"match": "target", "setup": "wrench", "probe": "pulse", "start": "window",
+                                      "new": "chat-plus", "projects": "folder", "settings": "sliders"}[key]))
             action.triggered.connect(callback)
             self.ubuntu_actions[key] = action
         self.utilities_menu = self.menuBar().addMenu("小工具")
         self.desktop_web_action = self.utilities_menu.addAction("Ubuntu 远程桌面…")
         self.desktop_web_action.setToolTip("在独立网页查看和触控 Ubuntu 当前桌面；浏览器需先登记设备。")
+        self.desktop_web_action.setIcon(line_icon("monitor"))
         self.desktop_web_action.triggered.connect(lambda: self.open_desktop_web())
         self.utilities_menu.addSeparator()
         self.windows_web_action = self.utilities_menu.addAction("Windows 远程桌面…")
         self.windows_web_action.setToolTip("在独立网页查看和触控远程 Windows 主机的当前桌面；浏览器需先登记设备。")
+        self.windows_web_action.setIcon(line_icon("monitor-panes"))
         self.windows_web_action.triggered.connect(lambda: self.open_desktop_web("windows"))
         self.windows_setup_action = self.utilities_menu.addAction("配置 Windows 主机")
         self.windows_setup_action.setToolTip("通过 SSH 在远程 Windows 主机安装或更新桌面助手。")
+        self.windows_setup_action.setIcon(line_icon("wrench"))
         self.windows_setup_action.triggered.connect(self.setup_windows_host)
         self.windows_probe_action = self.utilities_menu.addAction("测试 Windows 连接")
+        self.windows_probe_action.setIcon(line_icon("pulse"))
         self.windows_probe_action.triggered.connect(self.probe_windows_host)
         self.draft_menu = self.menuBar().addMenu("草稿")
         self.new_draft_action = self.draft_menu.addAction("新建草稿")
         self.new_draft_action.setToolTip("保留当前草稿，开始一份空白草稿。本机最多保留最近 10 份草稿。")
+        self.new_draft_action.setIcon(line_icon("file-plus"))
         self.new_draft_action.triggered.connect(self.new_draft)
         self.draft_menu.addSeparator()
         self.history_menu = self.menuBar().addMenu("发送记录")
         self.history_action = self.history_menu.addAction("查看发送记录…")
+        self.history_action.setIcon(line_icon("history"))
         self.history_action.triggered.connect(self.show_history_dialog)
         self.history_menu.addSeparator()
         self.history_menu.aboutToShow.connect(self.load_history)
         root = QWidget()
         self.setCentralWidget(root)
-        content = QVBoxLayout(root)
-        content.setContentsMargins(28, 18, 28, 16)
-        content.setSpacing(14)
-        header = QHBoxLayout()
+        page = QVBoxLayout(root)
+        page.setContentsMargins(0, 0, 0, 0)
+        page.setSpacing(0)
+        appbar = QFrame()
+        appbar.setObjectName("appbar")
+        header = QHBoxLayout(appbar)
+        header.setContentsMargins(28, 12, 28, 12)
         header.setSpacing(12)
         mark = QLabel()
         mark.setPixmap(icon().pixmap(44, 44))
@@ -1020,18 +1064,22 @@ class Window(QMainWindow):
         self.badge.setText("准备就绪")
         self.badge.setAccessibleName("当前状态")
         header.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignVCenter)
-        content.addLayout(header)
+        page.addWidget(appbar)
+        content = QVBoxLayout()
+        content.setContentsMargins(22, 12, 22, 10)
+        page.addLayout(content, 1)
         self.body_splitter = QSplitter(Qt.Orientation.Vertical)
         self.body_splitter.setObjectName("conversationSplitter")
-        self.body_splitter.setHandleWidth(10)
-        compose_area = QWidget()
+        self.body_splitter.setHandleWidth(8)
+        inset = Card.EDGE + 16
+        compose_area = Card()
         compose = QVBoxLayout(compose_area)
-        compose.setContentsMargins(0, 0, 0, 0)
+        compose.setContentsMargins(inset, inset - 4, inset, inset - 4)
         compose.setSpacing(10)
         self.body_splitter.addWidget(compose_area)
-        reply_area = QWidget()
+        reply_area = Card()
         reply = QVBoxLayout(reply_area)
-        reply.setContentsMargins(0, 0, 0, 0)
+        reply.setContentsMargins(inset, inset - 6, inset, inset - 2)
         reply.setSpacing(8)
         self.body_splitter.addWidget(reply_area)
         self.body_splitter.setCollapsible(0, True)
@@ -1050,7 +1098,7 @@ class Window(QMainWindow):
             editor_header.addStretch()
             if not english:
                 self.attach_button = QToolButton()
-                self.attach_button.setIcon(attachment_icon())
+                self.attach_button.setIcon(line_icon("paperclip"))
                 self.attach_button.setToolTip("载入附件，也可直接拖入图片、视频或文件")
                 self.attach_button.setAccessibleName("载入附件")
                 self.attach_button.setFixedSize(30, 28)
@@ -1058,6 +1106,8 @@ class Window(QMainWindow):
                 self.attach_button.clicked.connect(self.choose_attachments)
                 self.voice_button = QToolButton()
                 self.voice_button.setText("语音")
+                self.voice_button.setIcon(line_icon("mic"))
+                self.voice_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
                 self.voice_button.setToolTip("语音输入：点击开始录音，再点一次结束。在本机离线识别，文字追加到中文指令末尾。")
                 self.voice_button.setAccessibleName("语音输入")
                 self.voice_button.setAutoRaise(True)
@@ -1068,6 +1118,8 @@ class Window(QMainWindow):
             else:
                 self.copy_english_button = QToolButton()
                 self.copy_english_button.setText("复制")
+                self.copy_english_button.setIcon(line_icon("copy"))
+                self.copy_english_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
                 self.copy_english_button.setToolTip("复制当前完整英文稿")
                 self.copy_english_button.setAccessibleName("复制英文稿")
                 self.copy_english_button.setAutoRaise(True)
@@ -1115,10 +1167,10 @@ class Window(QMainWindow):
         transfer_bar.addWidget(self.cancel_upload_button)
         compose.addLayout(transfer_bar)
         actions = QHBoxLayout()
-        self.translate_button = button("仅翻译", lambda: self.translate(False))
-        self.send_button = button("发送英文稿", self.send)
+        self.translate_button = button("仅翻译", lambda: self.translate(False), glyph="translate")
+        self.send_button = button("发送英文稿", self.send, glyph="send")
         self.send_button.setEnabled(False)
-        self.both_button = button("翻译并发送", lambda: self.translate(True), True)
+        self.both_button = button("翻译并发送", lambda: self.translate(True), True, glyph="send")
         for b in [self.translate_button, self.send_button, self.both_button]:
             actions.addWidget(b)
             self.controls.append(b)
@@ -1151,7 +1203,7 @@ class Window(QMainWindow):
         terminal_header.addWidget(self.reply_sound)
         self.auto_refresh = QCheckBox("自动刷新")
         terminal_header.addWidget(self.auto_refresh)
-        self.refresh_button = button("刷新", self.refresh)
+        self.refresh_button = button("刷新", self.refresh, glyph="refresh")
         terminal_header.addWidget(self.refresh_button)
         reply.addLayout(terminal_header)
         self.terminal = QPlainTextEdit()
@@ -1401,7 +1453,7 @@ class Window(QMainWindow):
             self.draft_empty_action = None
         self.draft_actions = []
         for record in drafts:
-            action = self.draft_menu.addAction(menu_text(self.draft_caption(record)))
+            action = self.draft_menu.addAction(self.draft_icon, menu_text(self.draft_caption(record)))
             action.setData(record["id"])
             action.triggered.connect(lambda checked=False, draft_id=record["id"]: self.open_draft(draft_id))
             self.draft_actions.append(action)
@@ -2421,7 +2473,7 @@ class Window(QMainWindow):
             self.history_empty_action = None
         self.history_actions = []
         for record in self.history[:8]:
-            action = self.history_menu.addAction(menu_text(self.history_caption(record).replace("\n", " · ")))
+            action = self.history_menu.addAction(self.sent_icon, menu_text(self.history_caption(record).replace("\n", " · ")))
             action.setData(record)
             action.triggered.connect(lambda checked=False, record=record: self.restore_history(record))
             self.history_actions.append(action)

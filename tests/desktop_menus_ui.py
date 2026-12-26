@@ -124,6 +124,13 @@ def main():
                 assert window.menuBar().actions() == [menu.menuAction() for menu in menus]
                 assert [menu.title() for menu in menus] == ["设置", "翻译连接", "Ubuntu 客户端", "小工具", "草稿", "发送记录"]
                 assert not window.findChildren(QFrame, "sidebar")
+                # Every menu entry carries an icon; the connection choices keep their check mark instead.
+                for menu in menus:
+                    for action in menu.actions():
+                        if action.isSeparator() or not action.text() or action.text() in {"暂无已保存草稿", "暂无发送记录"}:
+                            continue
+                        assert action.isCheckable() != (not action.icon().isNull()), (menu.title(), action.text())
+                assert len(window.findChildren(desktop.Card)) == 2, "Compose and reply are two raised cards on the base layer"
                 assert window.body_splitter.width() >= window.centralWidget().width() - 90
                 assert window.history_dialog is None and window.history_list is None
 

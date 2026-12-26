@@ -106,3 +106,25 @@ def test_program_icon_file_is_drawn_from_the_same_mark_at_every_taskbar_size(tmp
     for name in ("ClaudeBridge.spec", "ClaudeBridgePortable.spec"):
         spec = (script.parents[1] / name).read_text(encoding="utf-8")
         assert "icon=bridge_icon()," in spec and "make_icon.py" in spec
+
+
+def test_phone_page_and_desktop_menus_draw_the_same_line_icons():
+    import re
+    from xml.etree import ElementTree
+    root = Path(__file__).resolve().parents[1]
+    page = (root / "mobile_web" / "index.html").read_text(encoding="utf-8")
+    symbols = dict(re.findall(r'<symbol id="([^"]+)" viewBox="0 0 24 24"><path d="([^"]+)"/></symbol>', page))
+    shared = {name[2:]: path for name, path in symbols.items() if name.startswith("i-")}
+    assert len(shared) >= 12
+    for name, path in shared.items():
+        assert brand.ICONS[name] == path, name
+        assert f'href="#i-{name}"' in page, f"{name} is defined but not used"
+    assert symbols["mic-icon"] == brand.ICONS["mic"] and symbols["paperclip"] == brand.ICONS["paperclip"]
+    assert symbols["refresh-icon"] == brand.ICONS["refresh"]
+    for name in brand.ICONS:
+        ElementTree.fromstring(brand.line_icon_svg(name))
+    # Every entry of every desktop menu that the app creates in code names an icon that exists.
+    source = (root / "app.py").read_text(encoding="utf-8")
+    used = set(re.findall(r'line_icon\("([a-z-]+)"', source)) | set(re.findall(r'glyph="([a-z-]+)"', source))
+    used |= {value for block in re.findall(r'line_icon\(\{([^}]+)\}', source) for value in re.findall(r': "([a-z-]+)"', block)}
+    assert len(used) >= 18 and used <= set(brand.ICONS), used - set(brand.ICONS)
