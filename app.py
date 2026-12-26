@@ -22,6 +22,7 @@ from core import (APP_DIR, DATA_DIR, PRESETS, BridgeError, CodexTranslator, SSH,
 from media import build_bundle, check_cancel, compose_prompt, discard_bundle, kind, upload_bundle
 from drafts import DraftStore, history_references, new_draft_id
 import voice
+from desktop_link import WindowsHost, host_name
 from device_auth import pairing_url
 from reply_translations import IncrementalReply, ReplyCache, translation_key, translation_revision
 
@@ -352,6 +353,12 @@ class Settings(QDialog):
             self.remote_fields[key] = field
             remote_form.addRow(title, field)
         remote_form.addRow(label("发送到 Ubuntu 当前打开的 Claude 桌面对话，沿用客户端里的账户和模型。端口、私钥等沿用 Windows 的 ~/.ssh/config。", "muted", True))
+        self.windows_host = QLineEdit(self.config.get("windows", {}).get("host", ""))
+        self.windows_host.setPlaceholderText("可选，例如 office-pc；留空则不使用 Windows 远程桌面")
+        self.windows_host.setAccessibleName("Windows 主机 SSH 别名")
+        remote_form.addRow("Windows 主机 SSH 别名", self.windows_host)
+        remote_form.addRow(label("可选的第二台主机：一台开启了 OpenSSH 服务器的远程 Windows 电脑。保存后用「小工具 → 配置 Windows 主机」安装桌面助手，"
+                                 "即可像 Ubuntu 桌面一样在网页里查看和操作它的当前桌面。Bridge 不会向它发送 Claude 指令。", "muted", True))
         remote_form.addRow(label("首次使用：保存设置 → 配置 Ubuntu → 打开客户端。请在 Ubuntu 完成登录；发送前让目标对话保持空白输入框。", "muted", True))
         tabs.addTab(ssh, "Ubuntu / SSH")
         from mobile_devices import DevicePanel
@@ -620,6 +627,9 @@ class Settings(QDialog):
             SSH(self.config["ssh"])
             self.config["voice"] = {**{k: f.text().strip() for k, f in self.voice_fields.items()},
                                     "language": self.voice_language.currentData()}
+            self.config["windows"] = {"host": self.windows_host.text().strip()}
+            if self.config["windows"]["host"]:
+                host_name(self.config["windows"]["host"])
             save_config(self.config)
         except BridgeError as exc:
             QMessageBox.warning(self, "设置未保存", str(exc))
@@ -938,7 +948,16 @@ class Window(QMainWindow):
         self.utilities_menu = self.menuBar().addMenu("小工具")
         self.desktop_web_action = self.utilities_menu.addAction("Ubuntu 远程桌面…")
         self.desktop_web_action.setToolTip("在独立网页查看和触控 Ubuntu 当前桌面；浏览器需先登记设备。")
-        self.desktop_web_action.triggered.connect(self.open_desktop_web)
+        self.desktop_web_action.triggered.connect(lambda: self.open_desktop_web())
+        self.utilities_menu.addSeparator()
+        self.windows_web_action = self.utilities_menu.addAction("Windows 远程桌面…")
+        self.windows_web_action.setToolTip("在独立网页查看和触控远程 Windows 主机的当前桌面；浏览器需先登记设备。")
+        self.windows_web_action.triggered.connect(lambda: self.open_desktop_web("windows"))
+        self.windows_setup_action = self.utilities_menu.addAction("配置 Windows 主机")
+        self.windows_setup_action.setToolTip("通过 SSH 在远程 Windows 主机安装或更新桌面助手。")
+        self.windows_setup_action.triggered.connect(self.setup_windows_host)
+        self.windows_probe_action = self.utilities_menu.addAction("测试 Windows 连接")
+        self.windows_probe_action.triggered.connect(self.probe_windows_host)
         self.draft_menu = self.menuBar().addMenu("草稿")
         self.new_draft_action = self.draft_menu.addAction("新建草稿")
         self.new_draft_action.setToolTip("保留当前草稿，开始一份空白草稿。本机最多保留最近 10 份草稿。")
@@ -1614,14 +1633,39 @@ class Window(QMainWindow):
         job.signals.failed.connect(failure)
         QThreadPool.globalInstance().start(job)
 
-    def open_desktop_web(self):
+    def windows_host_ready(self):
+        if self.config.get("windows", {}).get("host", "").strip():
+            return True
+        QMessageBox.information(self, "尚未配置 Windows 主机", "请先在「设置 → Ubuntu / SSH」填写 Windows 主机的 SSH 别名并保存。")
+        return False
+
+    def open_desktop_web(self, target="ubuntu"):
+        if target == "windows" and not self.windows_host_ready():
+            return
         try:
-            url = pairing_url(DATA_DIR).rstrip("/") + "/desktop"
+            url = pairing_url(DATA_DIR).rstrip("/") + ("/desktop?target=windows" if target == "windows" else "/desktop")
         except BridgeError as exc:
             QMessageBox.information(self, "请先配置手机入口", str(exc))
             return
         if not QDesktopServices.openUrl(QUrl(url)):
-            self.statusBar().showMessage("浏览器未能打开，请从手机入口的菜单进入 Ubuntu 远程桌面。")
+            self.statusBar().showMessage(f"浏览器未能打开，请从手机入口的菜单进入 {'Windows' if target == 'windows' else 'Ubuntu'} 远程桌面。")
+
+    def setup_windows_host(self):
+        if self.busy or not self.windows_host_ready():
+            return
+        host = dict(self.config["windows"])
+        self.job("正在配置 Windows 主机…", lambda: WindowsHost(host).install(),
+                 lambda result: self.statusBar().showMessage("Windows 主机的桌面助手已安装。可打开「小工具 → Windows 远程桌面…」。"))
+
+    def probe_windows_host(self):
+        if self.busy or not self.windows_host_ready():
+            return
+        host = dict(self.config["windows"])
+
+        def done(result):
+            state = "已登录桌面，可以查看" if result.get("interactive") else "已连接；请先在那台电脑登录并解锁桌面"
+            self.statusBar().showMessage(f"Windows 主机已连接 · {result.get('computer', host['host'])} · {state}")
+        self.job("正在测试 Windows 连接…", lambda: WindowsHost(host).probe(), done)
 
     def settings(self, section="api"):
         if self.busy:

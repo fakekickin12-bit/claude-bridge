@@ -32,6 +32,8 @@ MAX_PACKET = 1_500_000
 MAX_REQUEST = 100_000
 VIEWER_TTL = 30
 FRAME_TTL = 45
+# Frames per second offered by the screen cast; a viewer reads as fast as it can use them.
+FRAME_RATE = 5
 REMOTE = "org.gnome.Mutter.RemoteDesktop"
 CAST = "org.gnome.Mutter.ScreenCast"
 HEX32 = re.compile(r"[0-9a-f]{32}")
@@ -222,8 +224,8 @@ class MutterSession:
             self.width, self.height = max(2, int(width * scale) // 2 * 2), max(2, int(height * scale) // 2 * 2)
             self.pipeline = Gst.parse_launch(
                 f"pipewiresrc path={self.node_id} do-timestamp=true keepalive-time=500 always-copy=true ! "
-                "video/x-raw,pixel-aspect-ratio=1/1 ! videorate drop-only=false max-rate=2 ! "
-                "video/x-raw,framerate=2/1 ! videoconvert ! videoscale ! "
+                f"video/x-raw,pixel-aspect-ratio=1/1 ! videorate drop-only=false max-rate={FRAME_RATE} ! "
+                f"video/x-raw,framerate={FRAME_RATE}/1 ! videoconvert ! videoscale ! "
                 f"video/x-raw,width={self.width},height={self.height},pixel-aspect-ratio=1/1 ! "
                 "jpegenc quality=70 ! appsink name=frames emit-signals=true max-buffers=1 drop=true sync=false")
             self.pipeline.get_by_name("frames").connect("new-sample", self.on_sample)
@@ -509,7 +511,7 @@ class StreamController:
             if self.grants[frame]["expires"] < now:
                 self.grants.pop(frame, None)
 
-    def frame(self, viewer):
+    def frame(self, viewer, known_hash=None):
         identifier(viewer); self.expire()
         if viewer not in self.viewers and len(self.viewers) >= 16:
             raise StreamError("桌面查看设备已达到上限，请先关闭其他查看窗口。")
@@ -537,8 +539,14 @@ class StreamController:
         for old in own[:-8]:
             self.grants.pop(old, None)
         desktop_width, desktop_height = self.backend.geometry[2:]
+        # A viewer that already shows these exact pixels gets a fresh input grant
+        # without the image again; an idle desktop then costs almost no traffic.
+        image_hash = hashlib.sha256(raw).hexdigest()
+        unchanged = isinstance(known_hash, str) and hmac.compare_digest(known_hash, image_hash)
         return {"session_id": self.session_id, "frame_id": fid, "captured_at": captured_at,
-                "expires_at": self.grants[fid]["expires"], "mime": "image/jpeg", "image_base64": base64.b64encode(raw).decode("ascii"),
+                "expires_at": self.grants[fid]["expires"], "mime": "image/jpeg",
+                "image_base64": "" if unchanged else base64.b64encode(raw).decode("ascii"),
+                "image_hash": image_hash, "unchanged": unchanged,
                 "width": width, "height": height, "desktop_width": desktop_width, "desktop_height": desktop_height}
 
     def input(self, request):
@@ -613,7 +621,7 @@ class StreamController:
     def dispatch(self, request):
         action = request.get("action")
         if action == "desktop_frame":
-            return self.frame(request.get("viewer_id"))
+            return self.frame(request.get("viewer_id"), request.get("image_hash"))
         if action == "desktop_input":
             return self.input(request)
         if action == "desktop_input_status":

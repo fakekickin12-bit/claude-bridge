@@ -41,6 +41,9 @@ jobs:
           python tests/desktop_delivery_ui.py
           python tests/desktop_drafts_ui.py
           python tests/desktop_voice_ui.py
+          python tests/desktop_windows_ui.py
+      - name: Windows desktop helper under Windows PowerShell
+        run: python tests/windows_helper_checks.py
       - name: Mobile UI
         run: |
           node tests/mobile_reply_ui.js
@@ -76,3 +79,4 @@ jobs:
           python tests/desktop_attachment_checks.py
           python tests/desktop_delivery_status_checks.py
           python tests/desktop_progress_checks.py
+          python tests/windows_helper_checks.py

@@ -421,9 +421,44 @@ def dispatch(request):
     raise RemoteError("不支持的操作。")
 
 
+DESKTOP_ACTIONS = {"desktop_frame", "desktop_input", "desktop_input_status", "desktop_close"}
+
+
+def serve_desktop(source, sink):
+    """Answer desktop viewer requests over one SSH session: one JSON object per line.
+
+    Each line is handled exactly like a single desktop request, so the viewer
+    saves the SSH handshake and interpreter start, and nothing else changes.
+    """
+    def reply(value):
+        sink.write(json.dumps(value, ensure_ascii=True) + "\n")
+        sink.flush()
+
+    reply({"ok": True, "serve": "desktop", "version": VERSION})
+    while True:
+        line = source.readline(300001)
+        if not line or len(line) > 300000:
+            return
+        number = None
+        try:
+            request = json.loads(line)
+            number = request.get("id") if isinstance(request, dict) else None
+            if not isinstance(request, dict) or request.get("action") not in DESKTOP_ACTIONS:
+                raise RemoteError("不支持的桌面操作。")
+            reply({"id": number, "ok": True, **dispatch({**request, "transport": "desktop"})})
+        except Exception as exc:
+            from desktop_remote import DesktopError
+            message = str(exc) if isinstance(exc, (RemoteError, DesktopError)) else "远端配置或执行失败：" + type(exc).__name__
+            reply({"id": number, "ok": False, "error": message})
+
+
 if __name__ == "__main__":
     os.umask(0o077)
     try:
+        if sys.argv[1:] == ["--desktop-serve"]:
+            ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+            serve_desktop(sys.stdin, sys.stdout)
+            sys.exit(0)
         if len(sys.argv) == 3 and sys.argv[1] == "--receive":
             request = json.loads(base64.urlsafe_b64decode(sys.argv[2]))
             result = receive(request, sys.stdin.buffer)

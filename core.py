@@ -424,7 +424,9 @@ def defaults():
                     "transport": "desktop", "desktop_bin": "claude-desktop"}, "auto_enter": False,
             "pane_sizes": [460, 280], "auto_translate_reply": False,
             # Offline voice input: paths to a local whisper.cpp program and model.
-            "voice": {"binary": "", "model": "", "language": "zh"}}
+            "voice": {"binary": "", "model": "", "language": "zh"},
+            # Optional second cockpit target: a remote Windows host reached by SSH.
+            "windows": {"host": ""}}
 
 
 def mobile_settings(data_dir=None):
@@ -464,6 +466,7 @@ def load_config(path=None):
             raise BridgeError(f"配置文件无法读取，请检查：{path}") from None
     config["ssh"] = {**defaults()["ssh"], **config["ssh"], "transport": "desktop"}
     config["voice"] = {**defaults()["voice"], **(config["voice"] if isinstance(config.get("voice"), dict) else {})}
+    config["windows"] = {**defaults()["windows"], **(config["windows"] if isinstance(config.get("windows"), dict) else {})}
     return config
 
 

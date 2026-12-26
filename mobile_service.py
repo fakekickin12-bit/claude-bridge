@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 
 import core
 import voice
+from desktop_link import DesktopLink, TARGETS
 from device_auth import (DEVICE_COOKIE, DEVICE_TTL, PAIR_CODE_TTL,
                          create_device_tables, device_database, initialize_access,
                          issue_pairing_code, list_devices, password_hash,
@@ -166,6 +167,7 @@ class UploadReleaseRequest(BaseModel):
 class DesktopViewerRequest(BaseModel):
     model_config = {"extra": "forbid"}
     viewer_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    target: Literal["ubuntu", "windows"] = "ubuntu"
 
 
 class DesktopInputRequest(DesktopViewerRequest):
@@ -244,8 +246,21 @@ def service_instance(data_dir):
         handle.close()
 
 
+class SingleRequests:
+    """Desktop requests through an injected client, one call at a time."""
+
+    def __init__(self, factory):
+        self.factory = factory
+
+    def call(self, connection, action, timeout=30, **values):
+        return self.factory(connection).action(action, timeout=timeout, **values)
+
+    def close(self):
+        pass
+
+
 class MobileBridge:
-    def __init__(self, data_dir, *, ssh_factory=core.SSH, translator_factory=None):
+    def __init__(self, data_dir, *, ssh_factory=core.SSH, translator_factory=None, desktop_links=None):
         self.data_dir = Path(data_dir)
         self.directory = self.data_dir / "mobile"
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -254,7 +269,13 @@ class MobileBridge:
         self.translator_factory = translator_factory
         self.lock = threading.RLock()
         self.remote_lock = threading.Lock()
-        self.desktop_frame_lock = threading.Lock()
+        # A Windows host is a different machine: its input never waits for Ubuntu work.
+        self.windows_lock = threading.Lock()
+        self.desktop_frame_locks = {target: threading.Lock() for target in TARGETS}
+        if desktop_links is None:
+            desktop_links = ({"ubuntu": DesktopLink("ubuntu", single_factory=core.SSH), "windows": DesktopLink("windows")}
+                             if ssh_factory is core.SSH else {target: SingleRequests(ssh_factory) for target in TARGETS})
+        self.desktop_links = desktop_links
         self.event = threading.Event()
         self.stop_event = threading.Event()
         self.threads = []
@@ -297,6 +318,8 @@ class MobileBridge:
                     result TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL);
             """)
             create_device_tables(db)
+            if "target" not in {row[1] for row in db.execute("PRAGMA table_info(desktop_inputs)")}:
+                db.execute("ALTER TABLE desktop_inputs ADD COLUMN target TEXT NOT NULL DEFAULT 'ubuntu'")
             db.execute("UPDATE jobs SET state='unknown', error=?, updated_at=? WHERE state='running'",
                        ("后台曾在操作中重启，请检查 Ubuntu 和发送记录后再决定下一步。", time.time()))
             db.execute("UPDATE desktop_inputs SET state='unknown',updated_at=? WHERE state='pending'", (time.time(),))
@@ -331,13 +354,33 @@ class MobileBridge:
         key = core.unprotect_key(profile.get("key_encrypted", "")) or os.environ.get(profile.get("key_env", ""), "")
         return core.Translator(profile, key)
 
-    def desktop_connection(self):
-        connection = dict(self.config()["ssh"])
+    def desktop_connection(self, target="ubuntu"):
+        config = self.config()
+        if target == "windows":
+            host = str((config.get("windows") or {}).get("host") or "").strip()
+            if not host:
+                raise HTTPException(400, "尚未配置 Windows 主机。请在桌面「设置 → Ubuntu / SSH」填写 Windows 主机的 SSH 别名。")
+            connection = {"host": host, "target": "windows"}
+        else:
+            connection = dict(config["ssh"])
         revision = hashlib.sha256(json.dumps(connection, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         return connection, revision
 
-    def desktop_viewer(self, device_id, viewer_id, *, create=False):
-        connection, revision = self.desktop_connection()
+    def desktop_lock(self, target):
+        return self.windows_lock if target == "windows" else self.remote_lock
+
+    def release_idle_desktop_links(self):
+        """Close a kept-open desktop session once nobody is looking at that host."""
+        now = time.monotonic()
+        with self.lock:
+            watched = {entry["target"] for entry in self.desktop_viewers.values()
+                       if not entry["closed"] and now - entry["seen"] <= 120}
+        for target, link in self.desktop_links.items():
+            if target not in watched:
+                link.close()
+
+    def desktop_viewer(self, device_id, viewer_id, *, create=False, target="ubuntu"):
+        connection, revision = self.desktop_connection(target)
         now = time.monotonic()
         with self.lock:
             for identifier, entry in list(self.desktop_viewers.items()):
@@ -349,37 +392,47 @@ class MobileBridge:
                     raise HTTPException(409, "桌面查看已结束，请重新打开。")
                 if len(self.desktop_viewers) >= 32:
                     raise HTTPException(429, "打开的桌面画面较多，请先关闭其他画面。")
-                entry = {"device_id": device_id, "connection_revision": revision, "seen": now,
+                entry = {"device_id": device_id, "connection_revision": revision, "seen": now, "target": target,
                          "closed": False, "session_id": "", "frames": {}, "input_epoch": 0}
                 self.desktop_viewers[viewer_id] = entry
             if entry["device_id"] != device_id:
                 raise HTTPException(403, "这个桌面画面不属于当前设备。")
+            if entry["target"] != target:
+                raise HTTPException(409, "这个桌面画面属于另一台主机，请重新打开。")
             if entry["closed"] or entry["connection_revision"] != revision:
                 raise HTTPException(409, "桌面连接已结束或已变化，请重新打开。")
             entry["seen"] = now
             return entry, connection, revision
 
-    def desktop_frame(self, device_id, viewer_id, image_hash=""):
-        entry, connection, revision = self.desktop_viewer(device_id, viewer_id, create=True)
+    def desktop_frame(self, device_id, viewer_id, image_hash="", target="ubuntu"):
+        entry, connection, revision = self.desktop_viewer(device_id, viewer_id, create=True, target=target)
+        host = TARGETS[target]
         with self.lock:
             input_epoch = entry["input_epoch"]
         # Reading pixels does not take over focus. Keep it independent from the
         # comparatively slow Claude accessibility read and foreground job queue.
-        if not self.desktop_frame_lock.acquire(blocking=False):
+        frame_lock = self.desktop_frame_locks[target]
+        if not frame_lock.acquire(blocking=False):
             raise HTTPException(409, "正在读取桌面画面，请稍后刷新。")
         try:
-            frame = self.ssh_factory(connection).action("desktop_frame", viewer_id=viewer_id, timeout=30)
+            frame = self.desktop_links[target].call(connection, "desktop_frame", timeout=30, viewer_id=viewer_id,
+                                                    **({"image_hash": image_hash} if image_hash else {}))
             if not isinstance(frame, dict) or frame.get("mime") != "image/jpeg":
-                raise core.BridgeError("Ubuntu 未返回有效的桌面画面。")
+                raise core.BridgeError(f"{host} 未返回有效的桌面画面。")
+            # The host may answer "same pixels as the hash you already show" and
+            # leave the image out. Only the exact hash this viewer sent counts.
+            unchanged = bool(image_hash) and frame.get("unchanged") is True and frame.get("image_base64") == "" \
+                and isinstance(frame.get("image_hash"), str) and hmac.compare_digest(frame["image_hash"], image_hash)
             image = frame.get("image_base64", "")
-            if not isinstance(image, str) or not image or len(image) > 1400000:
-                raise core.BridgeError("桌面画面过大或无效。")
-            try:
-                raw = base64.b64decode(image, validate=True)
-            except (ValueError, TypeError):
-                raise core.BridgeError("桌面画面编码无效。") from None
-            if len(raw) > 1024 * 1024 or not raw.startswith(b"\xff\xd8\xff"):
-                raise core.BridgeError("桌面图片格式无效。")
+            if not unchanged:
+                if not isinstance(image, str) or not image or len(image) > 1400000:
+                    raise core.BridgeError("桌面画面过大或无效。")
+                try:
+                    raw = base64.b64decode(image, validate=True)
+                except (ValueError, TypeError):
+                    raise core.BridgeError("桌面画面编码无效。") from None
+                if len(raw) > 1024 * 1024 or not raw.startswith(b"\xff\xd8\xff"):
+                    raise core.BridgeError("桌面图片格式无效。")
             for name, maximum in (("width", 1600), ("height", 1600), ("desktop_width", 32768), ("desktop_height", 32768)):
                 if type(frame.get(name)) is not int or not 1 <= frame[name] <= maximum:
                     raise core.BridgeError("桌面画面尺寸无效。")
@@ -392,8 +445,8 @@ class MobileBridge:
                 raise core.BridgeError("桌面画面时间无效。")
             if expires <= time.time() or captured > time.time() + 60:
                 raise core.BridgeError("桌面画面已过期，请重新读取。")
-            if self.desktop_connection()[1] != revision:
-                raise HTTPException(409, "Ubuntu 连接已变化，请重新打开桌面。")
+            if self.desktop_connection(target)[1] != revision:
+                raise HTTPException(409, f"{host} 连接已变化，请重新打开桌面。")
             with self.lock:
                 if (entry["closed"] or self.desktop_viewers.get(viewer_id) is not entry
                         or entry["input_epoch"] != input_epoch):
@@ -406,14 +459,16 @@ class MobileBridge:
                 while len(entry["frames"]) > 3:
                     entry["frames"].pop(next(iter(entry["frames"])))
             response = {name: frame[name] for name in ("session_id", "frame_id", "captured_at", "expires_at", "mime",
-                "image_base64", "width", "height", "desktop_width", "desktop_height")}
-            current_hash = hashlib.sha256(raw).hexdigest()
-            response.update(image_hash=current_hash, unchanged=bool(image_hash and hmac.compare_digest(image_hash, current_hash)))
-            if response["unchanged"]:
-                response["image_base64"] = ""
+                "width", "height", "desktop_width", "desktop_height")}
+            if unchanged:
+                response.update(image_base64="", image_hash=image_hash, unchanged=True)
+            else:
+                current_hash = hashlib.sha256(raw).hexdigest()
+                same = bool(image_hash and hmac.compare_digest(image_hash, current_hash))
+                response.update(image_base64="" if same else image, image_hash=current_hash, unchanged=same)
             return response
         finally:
-            self.desktop_frame_lock.release()
+            frame_lock.release()
 
     @staticmethod
     def desktop_receipt(result, request_id, fingerprint):
@@ -445,19 +500,22 @@ class MobileBridge:
             if previous["fingerprint"] != fingerprint or previous["viewer_id"] != payload["viewer_id"]:
                 raise HTTPException(409, "原操作编号的内容已变化，不会再次执行。")
             return json.loads(previous["result"]) if previous["result"] else self.desktop_receipt(None, payload["request_id"], fingerprint)
-        entry, connection, revision = self.desktop_viewer(device_id, payload["viewer_id"])
+        target = payload.get("target", "ubuntu")
+        host = TARGETS[target]
+        entry, connection, revision = self.desktop_viewer(device_id, payload["viewer_id"], target=target)
         with self.lock:
             frame = entry["frames"].get(payload["frame_id"])
             if not frame or frame["session_id"] != payload["session_id"] or time.monotonic() >= frame["expires"]:
                 raise HTTPException(409, "画面已过期，请刷新后再操作。")
-        if not self.remote_lock.acquire(blocking=False):
-            raise HTTPException(409, "Ubuntu 正在处理 Bridge 操作，本次桌面输入尚未执行。")
+        lock = self.desktop_lock(target)
+        if not lock.acquire(blocking=False):
+            raise HTTPException(409, f"{host} 正在处理 Bridge 操作，本次桌面输入尚未执行。")
         try:
             with self.lock:
                 if entry["closed"] or entry["frames"].get(payload["frame_id"]) is not frame or time.monotonic() >= frame["expires"]:
                     raise HTTPException(409, "桌面画面已结束或过期，本次输入尚未执行。")
-            if self.desktop_connection()[1] != revision:
-                raise HTTPException(409, "Ubuntu 连接已变化，本次桌面输入尚未执行。")
+            if self.desktop_connection(target)[1] != revision:
+                raise HTTPException(409, f"{host} 连接已变化，本次桌面输入尚未执行。")
             with self.database() as db:
                 db.execute("BEGIN IMMEDIATE")
                 previous = db.execute("SELECT * FROM desktop_inputs WHERE id=?", (payload["request_id"],)).fetchone()
@@ -465,19 +523,22 @@ class MobileBridge:
                     if previous["device_id"] != device_id or previous["fingerprint"] != fingerprint:
                         raise HTTPException(409, "桌面操作编号已使用。")
                     return json.loads(previous["result"]) if previous["result"] else self.desktop_receipt(None, payload["request_id"], fingerprint)
-                db.execute("INSERT INTO desktop_inputs(id,device_id,viewer_id,connection_revision,fingerprint,state,created_at,updated_at) VALUES(?,?,?,?,?,'pending',?,?)",
-                    (payload["request_id"], device_id, payload["viewer_id"], revision, fingerprint, time.time(), time.time()))
+                db.execute("INSERT INTO desktop_inputs(id,device_id,viewer_id,connection_revision,fingerprint,state,created_at,updated_at,target) VALUES(?,?,?,?,?,'pending',?,?,?)",
+                    (payload["request_id"], device_id, payload["viewer_id"], revision, fingerprint, time.time(), time.time(), target))
             with self.lock:
                 entry["input_epoch"] += 1
                 entry["frames"].clear()
             try:
-                result = self.ssh_factory(connection).action("desktop_input", viewer_id=payload["viewer_id"],
-                    session_id=payload["session_id"], frame_id=payload["frame_id"], request_id=payload["request_id"], event=event, timeout=25)
+                # The fingerprint travels with the request so that every helper
+                # records the same identity for this request number.
+                result = self.desktop_links[target].call(connection, "desktop_input", timeout=25, viewer_id=payload["viewer_id"],
+                    session_id=payload["session_id"], frame_id=payload["frame_id"], request_id=payload["request_id"],
+                    event=event, fingerprint=fingerprint)
             except Exception:
                 result = None
             return self.save_desktop_receipt(payload["request_id"], self.desktop_receipt(result, payload["request_id"], fingerprint))
         finally:
-            self.remote_lock.release()
+            lock.release()
 
     def desktop_status(self, device_id, payload):
         with self.database() as db:
@@ -491,18 +552,23 @@ class MobileBridge:
         payload = {**payload, "fingerprint": row["fingerprint"]}
         if row["state"] in {"applied", "not_applied"} and row["result"]:
             return json.loads(row["result"])
-        connection, revision = self.desktop_connection()
-        if row["connection_revision"] != revision or not self.remote_lock.acquire(blocking=False):
+        target = row["target"] if row["target"] in TARGETS else "ubuntu"
+        try:
+            connection, revision = self.desktop_connection(target)
+        except HTTPException:
+            return self.desktop_receipt(None, payload["request_id"], payload["fingerprint"])
+        lock = self.desktop_lock(target)
+        if row["connection_revision"] != revision or not lock.acquire(blocking=False):
             return self.desktop_receipt(None, payload["request_id"], payload["fingerprint"])
         try:
             try:
-                result = self.ssh_factory(connection).action("desktop_input_status", viewer_id=payload["viewer_id"],
-                    request_id=payload["request_id"], fingerprint=payload["fingerprint"], timeout=15)
+                result = self.desktop_links[target].call(connection, "desktop_input_status", timeout=15,
+                    viewer_id=payload["viewer_id"], request_id=payload["request_id"], fingerprint=payload["fingerprint"])
             except Exception:
                 result = None
             return self.save_desktop_receipt(payload["request_id"], self.desktop_receipt(result, payload["request_id"], payload["fingerprint"]))
         finally:
-            self.remote_lock.release()
+            lock.release()
 
     def desktop_close(self, device_id, viewer_id):
         with self.lock:
@@ -512,16 +578,18 @@ class MobileBridge:
             if entry:
                 entry["closed"] = True
                 entry["frames"].clear()
-        if entry and self.remote_lock.acquire(blocking=False):
+        lock = self.desktop_lock(entry["target"]) if entry else None
+        if entry and lock.acquire(blocking=False):
             try:
-                connection, revision = self.desktop_connection()
-                if entry["connection_revision"] == revision:
-                    try:
-                        self.ssh_factory(connection).action("desktop_close", viewer_id=viewer_id, timeout=10)
-                    except Exception:
-                        pass
+                try:
+                    connection, revision = self.desktop_connection(entry["target"])
+                    if entry["connection_revision"] == revision:
+                        self.desktop_links[entry["target"]].call(connection, "desktop_close", timeout=10, viewer_id=viewer_id)
+                except Exception:
+                    pass
             finally:
-                self.remote_lock.release()
+                lock.release()
+        self.release_idle_desktop_links()
         return {"closed": True}
 
     def job(self, job_id):
@@ -732,7 +800,8 @@ class MobileBridge:
                 "target": target, "reply": reply,
                 "connection_revision": hashlib.sha256(json.dumps(config.get("ssh", {}), ensure_ascii=False, sort_keys=True).encode()).hexdigest(),
                 "capabilities": {"incremental_reply_translation": True,
-                                 "voice_input": voice.configured(config.get("voice"), self.data_dir)},
+                                 "voice_input": voice.configured(config.get("voice"), self.data_dir),
+                                 "windows_desktop": bool(str((config.get("windows") or {}).get("host") or "").strip())},
                 "worker": {"online": self.worker_alive(),
                            "busy": active is not None},
                 "active_job": self.job(active) if active else None}
@@ -1344,8 +1413,10 @@ class MobileBridge:
                     active = self.active_job
                     translating_reply = self.active_job_action == "translate_reply"
                     recent = time.monotonic() - self.last_seen < 45
-                    desktop_active = any(not entry["closed"] and time.monotonic() - entry["seen"] < 45
+                    desktop_active = any(not entry["closed"] and entry["target"] == "ubuntu"
+                                         and time.monotonic() - entry["seen"] < 45
                                          for entry in self.desktop_viewers.values())
+                self.release_idle_desktop_links()
                 if self.projects_requested.is_set() and active is None:
                     self.fetch_projects()
                 elif recent and not desktop_active and (active is None or translating_reply):
@@ -1374,6 +1445,8 @@ class MobileBridge:
         self.event.set()
         self.receipt_event.set()
         self.capture_wake.set()
+        for link in self.desktop_links.values():
+            link.close()
 
 
 def create_app(data_dir, public_origin, *, start_worker=True, bridge=None):
@@ -1497,7 +1570,7 @@ def create_app(data_dir, public_origin, *, start_worker=True, bridge=None):
     @app.post("/api/desktop/frame")
     def desktop_frame(payload: DesktopFrameRequest, request: Request):
         session(request, mutation=True)
-        return service.desktop_frame(request.state.device["id"], payload.viewer_id, payload.image_hash)
+        return service.desktop_frame(request.state.device["id"], payload.viewer_id, payload.image_hash, payload.target)
 
     @app.post("/api/desktop/input")
     def desktop_input(payload: DesktopInputRequest, request: Request):

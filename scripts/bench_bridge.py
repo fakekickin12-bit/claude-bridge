@@ -207,6 +207,79 @@ def cached_reply_replay(paragraphs=12):
     return elapsed, jobs, paid
 
 
+FAKE_SSH = r'''#!{python}
+"""Stands in for ssh: a fixed session setup time, then a local fake desktop helper."""
+import base64, hashlib, json, os, sys, time
+time.sleep({setup})
+command = sys.argv[-1]
+picture = b"\xff\xd8\xff" + bytes(range(256)) * 600          # about 150 KB of "JPEG"
+sent = 0
+
+def frame(request):
+    global picture
+    if os.environ.get("BENCH_SCREEN") == "changing":
+        picture = b"\xff\xd8\xff" + os.urandom(16) + picture[19:]
+    now, digest = time.time(), hashlib.sha256(picture).hexdigest()
+    same = request.get("image_hash") == digest
+    return {{"session_id": "a" * 32, "frame_id": os.urandom(16).hex(), "captured_at": now, "expires_at": now + 45,
+            "mime": "image/jpeg", "image_base64": "" if same else base64.b64encode(picture).decode(), "image_hash": digest,
+            "unchanged": same, "width": 1600, "height": 900, "desktop_width": 1920, "desktop_height": 1080}}
+
+def reply(value):
+    global sent
+    raw = json.dumps(value) + "\n"
+    sent += len(raw)
+    sys.stdout.write(raw); sys.stdout.flush()
+    with open(os.environ["BENCH_TRAFFIC"], "a") as log:
+        log.write(str(len(raw)) + "\n")
+
+if "--desktop-serve" in command:
+    reply({{"ok": True, "serve": "desktop"}})
+    for line in sys.stdin:
+        request = json.loads(line)
+        reply({{"id": request["id"], "ok": True, **frame(request)}})
+else:
+    reply({{"ok": True, **frame(json.loads(sys.stdin.read()))}})
+'''
+
+
+def desktop_frames(screen, reads=20, setup=0.3):
+    """The phone page reading the remote desktop through this PC, with a simulated SSH session setup time."""
+    if os.name == "nt":
+        return None
+    import mobile_service as mobile
+    folder = workspace / f"desktop-{screen}"
+    (folder / "bin").mkdir(parents=True)
+    fake = folder / "bin" / "ssh"
+    fake.write_text(FAKE_SSH.format(python=sys.executable, setup=setup), encoding="utf-8")
+    fake.chmod(0o755)
+    traffic = folder / "traffic.log"
+    traffic.write_text("")
+    data = folder / "data"
+    core.atomic_json(data / "config.json", {"schema_version": 2, "provider": "p", "profiles": {"p": {"label": "p", "kind": "api"}},
+                                            "ssh": {"host": "synthetic-host", "transport": "desktop"}})
+    previous = {name: os.environ.get(name) for name in ("PATH", "BENCH_SCREEN", "BENCH_TRAFFIC")}
+    os.environ.update(PATH=str(folder / "bin") + os.pathsep + os.environ["PATH"], BENCH_SCREEN=screen, BENCH_TRAFFIC=str(traffic))
+    try:
+        bridge = mobile.MobileBridge(data)
+        viewer = "b" * 32
+        shown = bridge.desktop_frame("device", viewer, "")["image_hash"]   # opening the page
+        traffic.write_text("")
+        started = time.perf_counter()
+        for _ in range(reads):
+            answer = bridge.desktop_frame("device", viewer, shown)
+            shown = answer["image_hash"]
+        elapsed = time.perf_counter() - started
+        bridge.close()
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+    return elapsed / reads, sum(int(line) for line in traffic.read_text().split())
+
+
 for size in (20, 100):
     seconds, segments = reply_catch_up(size)
     results[f"reply_catch_up_{size}kb_ms"] = round(seconds * 1000, 1)
@@ -221,6 +294,13 @@ results["cached_reply_segments"] = paid
 results["cached_reply_replay_s"] = round(elapsed, 2)
 results["cached_reply_replay_jobs"] = jobs
 results["cached_reply_model_calls_on_replay"] = 0
+for screen in ("still", "changing"):
+    measured = desktop_frames(screen)
+    if measured is None:
+        results[f"desktop_{screen}_screen"] = "skipped (needs a POSIX shell for the fake ssh)"
+    else:
+        results[f"desktop_{screen}_screen_ms_per_frame"] = round(measured[0] * 1000, 1)
+        results[f"desktop_{screen}_screen_kb_from_host_20_frames"] = round(measured[1] / 1024, 1)
 shutil.rmtree(workspace, ignore_errors=True)
 if args.json:
     print(json.dumps(results, ensure_ascii=False))

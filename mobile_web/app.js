@@ -33,7 +33,7 @@
     refreshProjects: byId("projects-refresh-button"),
     sessionPicker: byId("session-picker"), session: byId("session-select"),
     enterSession: byId("enter-session-button"),
-    desktopOpen: byId("desktop-open-button"),
+    desktopOpen: byId("desktop-open-button"), windowsDesktop: byId("windows-desktop-button"),
     source: byId("source"), english: byId("english"), draftState: byId("draft-state"), copyEnglish: byId("english-copy-button"),
     draftSelect: byId("draft-select"), newDraft: byId("new-draft-button"), voice: byId("voice-button"),
     attach: byId("attach-button"), fileInput: byId("file-input"), attachments: byId("attachment-list"),
@@ -1080,6 +1080,7 @@
     for (const button of ui.attachments.querySelectorAll("button")) button.disabled = Boolean(pendingJob || posting);
     if (ui.draftSelect) ui.draftSelect.disabled = localBusy || voiceActive() || !parkedDrafts.length;
     if (ui.newDraft) ui.newDraft.disabled = localBusy || voiceActive();
+    if (ui.windowsDesktop) ui.windowsDesktop.hidden = serverState?.capabilities?.windows_desktop !== true;
     if (ui.voice) {
       // Shown only when this backend knows the feature; explained on tap when it is not set up yet.
       ui.voice.hidden = serverState?.capabilities?.voice_input === undefined;
@@ -1802,6 +1803,7 @@
   ui.matchCurrent?.addEventListener("click", () => createJob("match_current"));
   ui.projectsButton?.addEventListener("click", showProjects);
   ui.desktopOpen?.addEventListener("click", () => window.open("/desktop", "_blank", "noopener"));
+  ui.windowsDesktop?.addEventListener("click", () => window.open("/desktop?target=windows", "_blank", "noopener"));
   ui.refreshProjects?.addEventListener("click", () => {
     if (!navigationBusy()) loadProjects(true);
   });

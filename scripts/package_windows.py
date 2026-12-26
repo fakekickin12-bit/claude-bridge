@@ -19,7 +19,7 @@ LICENSE_URLS = {
     "LGPL-3.0.txt": "https://www.gnu.org/licenses/lgpl-3.0.txt",
     "GPL-3.0.txt": "https://www.gnu.org/licenses/gpl-3.0.txt",
 }
-BACKEND = ("core.py", "device_auth.py", "media.py", "mobile_service.py", "reply_translations.py", "voice.py",
+BACKEND = ("core.py", "device_auth.py", "media.py", "mobile_service.py", "reply_translations.py", "voice.py", "desktop_link.py",
            "remote.py", "desktop_remote.py", "desktop_stream.py", "requirements-mobile.txt")
 DOCS = ("README.md", "LICENSE", "SECURITY.md", "THIRD_PARTY_NOTICES.md")
 

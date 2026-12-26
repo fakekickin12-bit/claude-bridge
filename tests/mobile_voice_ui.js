@@ -39,6 +39,7 @@ class Element {
 class VoiceService {
   constructor(capability = true) {
     this.capability = capability;
+    this.windowsHost = false;
     this.recordings = [];
     this.jobs = [];
     this.answer = {text: "并运行测试"};
@@ -49,6 +50,7 @@ class VoiceService {
     if (url === "/api/state") {
       const capabilities = {incremental_reply_translation: true};
       if (this.capability !== "absent") capabilities.voice_input = this.capability;
+      if (this.windowsHost) capabilities.windows_desktop = true;
       return response({csrf: "synthetic-csrf", profiles: [{id: "synthetic", label: "Synthetic API", kind: "api", model: "synthetic"}],
         default_profile: "synthetic", target: {ready: true, mode: "Chat", context: "a".repeat(64)}, capabilities,
         worker: {online: true, busy: false}, reply: {text: "", generating: false}, active_job: null});
@@ -89,7 +91,7 @@ function browser(service, {rate = 16000, microphone = "granted", source = "检�
   const intervals = new Map();
   const listeners = new Map();
   const tabs = ["compose", "reply", "history"].map(tab => { const item = new Element(); item.dataset.tab = tab; return item; });
-  const audio = {requests: 0, stoppedTracks: 0, closed: 0, processor: null, requestedRate: null};
+  const audio = {requests: 0, stoppedTracks: 0, closed: 0, processor: null, requestedRate: null, opened: []};
   class FakeAudioContext {
     constructor(options) {
       audio.requestedRate = options?.sampleRate;
@@ -116,7 +118,8 @@ function browser(service, {rate = 16000, microphone = "granted", source = "检�
     setInterval(callback, milliseconds) { intervals.set(milliseconds, callback); return milliseconds; },
     clearInterval: id => intervals.delete(id), document,
     localStorage: {getItem: key => storage.get(key) || null, setItem: (key, value) => storage.set(key, value)},
-    window: {location: {hash: "", pathname: "/", search: ""}, history: {replaceState() {}}, addEventListener() {}},
+    window: {location: {hash: "", pathname: "/", search: ""}, history: {replaceState() {}}, addEventListener() {},
+      open: (...args) => audio.opened.push(args)},
     navigator: microphone === "unsupported" ? {} : {mediaDevices: {async getUserMedia(constraints) {
       audio.requests += 1;
       assert.equal(constraints.audio.channelCount, 1);
@@ -285,7 +288,22 @@ async function failuresKeepTheDraftUntouched() {
   assert.equal(page.audio.stoppedTracks, 3);
 }
 
+async function windowsCockpitIsOfferedOnlyWhenAHostIsConfigured() {
+  const plain = browser(new VoiceService());
+  await ready(plain);
+  assert.equal(plain.elements.get("windows-desktop-button").hidden, true, "No Windows host, no button");
+  const service = new VoiceService();
+  service.windowsHost = true;
+  const page = browser(service);
+  await ready(page);
+  assert.equal(page.elements.get("windows-desktop-button").hidden, false);
+  page.click("windows-desktop-button");
+  page.click("desktop-open-button");
+  assert.deepEqual(page.audio.opened.map(args => args[0]), ["/desktop?target=windows", "/desktop"]);
+}
+
 (async () => {
+  await windowsCockpitIsOfferedOnlyWhenAHostIsConfigured();
   await spokenTextIsAppendedToTheChineseInstruction();
   await otherSampleRatesAreResampledAndLongSpeechStopsItself();
   await unavailableStatesExplainThemselvesWithoutRecording();

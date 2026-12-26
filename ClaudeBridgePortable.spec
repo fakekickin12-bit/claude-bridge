@@ -5,7 +5,7 @@ a = Analysis(
     ['app.py'],
     pathex=[],
     binaries=[],
-    datas=[('remote.py', '.'), ('desktop_remote.py', '.'), ('desktop_stream.py', '.')],
+    datas=[('remote.py', '.'), ('desktop_remote.py', '.'), ('desktop_stream.py', '.'), ('windows_desktop.ps1', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
