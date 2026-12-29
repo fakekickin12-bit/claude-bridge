@@ -421,6 +421,7 @@ def test_match_current_reads_open_task_without_ready_or_navigation(backend):
     assert "draft" not in result["result"]["target"] and "password" not in result["result"]["target"]
     assert backend.service.reply["context"] == "e" * 64
     assert backend.service.reply["text"] == "Current running task reply" and backend.service.reply["generating"]
+    assert backend.service.reply["preserved"] is False
     assert [name for name, _ in backend.remote.calls] == ["match_current", "capture"]
     assert not backend.translator.translations and not backend.translator.reply_translations
     assert not backend.service.receipt_due and not (backend.directory / "history").exists()
@@ -1680,3 +1681,19 @@ def test_only_one_voice_recognition_runs_at_a_time(backend, tmp_path):
         backend.service.voice_lock.release()
     assert busy.status_code == 409 and "正在识别" in busy.json()["detail"]
     assert backend.client.post("/api/voice", headers=headers, content=synthetic_recording()).status_code == 200
+
+
+def test_reply_kept_by_the_helper_reaches_the_phone_with_its_status(backend):
+    """While one row of the turn cannot be attributed, the helper returns the reply it verified earlier."""
+    kept = "本轮有一条消息的归属尚未确认，已保留此前确认的本轮回复；确认后会继续补齐。"
+    backend.remote.context = "e" * 64
+    backend.remote.reply.update(text="Verified so far", mode="Code", generating=True, scope="current_turn", message_count=1,
+                                turn_id="d" * 64, read_status="ready", partial=True, preserved=True, read_reason=kept)
+    assert run(backend, mobile.JobRequest(id=uuid.uuid4().hex, action="match_current"))["state"] == "submitted"
+    reply = backend.service.reply
+    assert reply["text"] == "Verified so far" and reply["turn_id"] == "d" * 64 and reply["context"] == "e" * 64
+    assert reply["preserved"] is True and reply["read_reason"] == kept and reply["read_status"] == "ready"
+    # Only a real flag from the helper counts.
+    backend.remote.reply.update(preserved="yes")
+    assert run(backend, mobile.JobRequest(id=uuid.uuid4().hex, action="match_current"))["state"] == "submitted"
+    assert backend.service.reply["preserved"] is False

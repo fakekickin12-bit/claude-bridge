@@ -3142,8 +3142,10 @@ class Window(QMainWindow):
         self.reply_question = question if self.reply_awaiting_input and isinstance(question, dict) else {}
         self.reply_generating = bool(result.get("generating", False)) and not self.reply_awaiting_input
         self.reply_read_error = ""
-        self.reply_read_status = "" if self.reply_original or self.reply_awaiting_input else result.get("read_reason") or (
-            "Claude 正在处理当前任务，暂未返回正文…" if self.reply_generating else "当前会话暂未读到 Claude 回复。")
+        # A reply kept from an earlier read of this same turn says so, even though there is text to show.
+        kept = result.get("preserved") is True and isinstance(result.get("read_reason"), str) and result["read_reason"]
+        self.reply_read_status = kept or ("" if self.reply_original or self.reply_awaiting_input else result.get("read_reason") or (
+            "Claude 正在处理当前任务，暂未返回正文…" if self.reply_generating else "当前会话暂未读到 Claude 回复。"))
         self.terminal.setPlaceholderText(("Claude 正在等待你选择，具体选项暂未读到。请到 Ubuntu 查看并操作。"
                                          if self.reply_awaiting_input else self.reply_read_status)
                                         or "显示当前任务的回复和新增内容。拖动上方分隔条调整阅读区高度。")

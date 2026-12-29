@@ -347,6 +347,19 @@ async function latestReadStatesAreExplicitWithoutPaidCalls() {
   assert.equal(page.elements.get("reply-empty").textContent, "当前会话尚无 Claude 回复。");
   assert.equal(empty.posts.length, 0);
 
+  // A reply kept from an earlier read of the same turn stays visible and says why it is not growing.
+  const keptReason = "本轮有一条消息的归属尚未确认，已保留此前确认的本轮回复；确认后会继续补齐。";
+  const kept = new ReadService({text: "Verified so far", source_hash: "1".repeat(64), mode: "Code", context, generating: true,
+    updated_at: 2, loading: false, read_status: "ready", read_reason: keptReason, preserved: true, turn_id: "d".repeat(64)});
+  const keptPage = browser(kept, new Map([[storageKey, JSON.stringify({profile: profileId, replyTranslated: false})]]));
+  await settle(() => keptPage.elements.get("reply-status").textContent.includes(keptReason), "Kept reply status");
+  assert.equal(keptPage.elements.get("reply-text").textContent, "Verified so far");
+  const plain = new ReadService({text: "Verified so far", source_hash: "1".repeat(64), mode: "Code", context, generating: false,
+    updated_at: 2, loading: false, read_status: "ready", read_reason: keptReason, preserved: "yes", turn_id: "d".repeat(64)});
+  const plainPage = browser(plain, new Map([[storageKey, JSON.stringify({profile: profileId, replyTranslated: false})]]));
+  await settle(() => plainPage.elements.get("reply-text").textContent === "Verified so far", "Ordinary reply");
+  assert.ok(!plainPage.elements.get("reply-status").textContent.includes(keptReason), "Only a real flag shows the kept status");
+
   const failure = new ReadService({text: "", source_hash: "", mode: "Code", context, generating: false,
     updated_at: 0, loading: false, read_status: "error", error: "最新回复读取超时，请刷新重试。"});
   const storage = new Map([[storageKey, JSON.stringify({profile: profileId, replyTranslated: true,

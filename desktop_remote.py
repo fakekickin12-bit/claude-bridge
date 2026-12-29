@@ -1611,17 +1611,37 @@ def accessible_key(node):
     return value
 
 
-def turn_article_speaker(article):
-    """Classify native speaker metadata without traversing either speaker's body."""
+TURN_ARTICLE_NODES = 256
+TURN_CLASSIFY_LIMIT = 6000
+TURN_UNVERIFIED_REASON = "本轮有一条消息的归属尚未确认（可能是工具活动，或尚未载入完的新消息），请稍后刷新本轮回复。"
+TURN_PRESERVED_REASON = "本轮有一条消息的归属尚未确认，已保留此前确认的本轮回复；确认后会继续补齐。"
+
+
+def turn_article_speaker(article, budget=None):
+    """Say whose message one native article is, without reading either speaker's body.
+
+    Returns (speaker, label_hash). The speaker is "user" for the human message that starts a turn,
+    "assistant" for an article that carries Claude's reply, "activity" for a Claude-side row with
+    nothing to read (a tool call, a command, progress), and None when the article cannot be
+    attributed. Only roles, attributes and the screen-reader speaker headings are inspected.
+
+    A turn that runs tools shows such activity articles between Claude's replies, and a prompt sent
+    with attachments carries them ahead of its text, so the whole structure of the article is
+    searched (bounded), not just its first few nodes.
+    """
     headings = []
-    remaining = [32]
+    remaining = [TURN_ARTICLE_NODES]
+    seen = {"status": False, "complete": True}
 
     def identify(node, depth):
         remaining[0] -= 1
-        if remaining[0] < 0 or depth > 5:
+        if budget is not None:
+            budget[0] -= 1
+        if remaining[0] < 0 or depth > 12 or budget is not None and budget[0] < 0:
+            seen["complete"] = False
             return None
         role, attrs = node.getRoleName(), node_attributes(node)
-        classes = attrs.get("class", "").split()
+        classes, tag = attrs.get("class", "").split(), attrs.get("tag", "")
         if "group/bubble" in classes or "bg-[var(--cds-bg-user-message)]" in classes:
             return "user"
         if "group/message-row" in classes:
@@ -1629,11 +1649,16 @@ def turn_article_speaker(article):
         if role == "heading" and "sr-only" in classes:
             headings.append(node)
             return None
-        if role in REPLY_BODY_ROLES or role in {"push button", "toggle button", "entry", "tool bar", "status bar"}:
+        if "group/status" in classes:
+            seen["status"] = True      # Code's tool and progress rows; their text is never read.
             return None
-        for index in range(min(node.childCount, 32)):
+        if ("sr-only" in classes or "epitaxy-question-card" in classes or role in REPLY_BODY_ROLES or role in {
+                "push button", "toggle button", "entry", "tool bar", "status bar", "menu", "menu item"}
+                or tag in {"p", "pre", "blockquote", "ul", "ol", "table", "button", "time"}):
+            return None
+        for index in range(node.childCount):
             found = identify(node.getChildAtIndex(index), depth + 1)
-            if found is not None:
+            if found is not None or not seen["complete"]:
                 return found
         return None
 
@@ -1644,28 +1669,77 @@ def turn_article_speaker(article):
             speaker = "user"
         elif any(label in {"Claude responded", "Claude said"} or label.startswith(("Claude responded:", "Claude said:")) for label in labels):
             speaker = "assistant"
+        elif any(label == "Claude" or label.startswith("Claude ") for label in labels):
+            # A heading that names Claude: Claude's side, so never the human boundary. Whatever reply
+            # text it holds is read; with none (a tool call, a command, "thinking") it is activity only.
+            try:
+                speaker = "assistant" if direct_reply_payload(article) else "activity"
+            except ReplyReadLimit:
+                speaker = "assistant"
+        elif seen["status"] and seen["complete"]:
+            # A tool or progress status in an article searched to the end without finding a human
+            # bubble or heading: a tool row. Its command and output are not Claude's reply.
+            speaker = "activity"
     label_hash = hashlib.sha256(json.dumps(labels, ensure_ascii=False).encode()).hexdigest()
     return speaker, label_hash
 
 
+def article_outline(article):
+    """The shape of an article that could not be attributed, for the status line: roles and layout
+    classes only, never a name or any text, so the row can be reported and recognised later."""
+    parts, remaining = [], [10]
+
+    def visit(node, depth):
+        remaining[0] -= 1
+        if remaining[0] < 0 or depth > 3:
+            return
+        role, attrs = node.getRoleName(), node_attributes(node)
+        marks = [value for value in attrs.get("class", "").split() if re.fullmatch(r"(?:group/[a-z-]{1,24}|epitaxy-[a-z-]{1,32}|sr-only)", value)]
+        parts.append(("›" * depth + " " if depth else "") + re.sub(r"[^a-z ]", "", str(role).lower())[:24] + "".join("." + mark for mark in marks[:2]))
+        if role in REPLY_BODY_ROLES or role in {"push button", "toggle button", "entry", "tool bar"}:
+            return
+        for index in range(min(node.childCount, 4)):
+            visit(node.getChildAtIndex(index), depth + 1)
+
+    try:
+        visit(article, 0)
+    except Exception:
+        return ""
+    return "　".join(parts)[:160]
+
+
+def unverified_reason(snapshot_or_article, base=TURN_UNVERIFIED_REASON):
+    outline = article_outline(snapshot_or_article) if snapshot_or_article is not None else ""
+    return base + ("（未识别的行结构：" + outline + "）" if outline else "")
+
+
 def current_turn_snapshot(page, context):
-    """Read reverse structural metadata only, stopping at the newest native human message."""
+    """Read reverse structural metadata only, stopping at the newest native human message.
+
+    Besides the reply rows, the result lists the articles that could not be attributed
+    ("unverified"). Such a row may be tool activity or a human message that is still mounting, so
+    the scan still goes on to the confirmed human boundary to identify the turn, and the caller
+    reads nothing across it.
+    """
     feeds = [node for node, role, attrs in reply_metadata_nodes(page, reverse=True, prune_feeds=True)
              if message_feed(node, role, attrs)]
     if len(feeds) != 1:
         raise ReplyReadLimit("当前会话的消息列表尚未载入，请稍后刷新。")
     feed = feeds[0]
     feed_key = accessible_key(feed)
-    rows, anchor = [], None
+    rows, anchor, unverified, budget = [], None, [], [TURN_CLASSIFY_LIMIT]
     for node, role, attrs in reply_metadata_nodes(feed, reverse=True, limit=TURN_METADATA_LIMIT, turn_boundaries=True):
         classes = attrs.get("class", "").split()
         is_user = "group/bubble" in classes or "bg-[var(--cds-bg-user-message)]" in classes
         direct_row = "group/message-row" in classes
         label_hash = ""
         if role == "article":
-            speaker, label_hash = turn_article_speaker(node)
+            speaker, label_hash = turn_article_speaker(node, budget)
             if speaker is None:
-                raise ReplyReadLimit("当前消息的归属尚未确认，请稍后刷新本轮回复。")
+                unverified.append({"id": accessible_key(node), "newer": len(rows), "node": node})
+                continue
+            if speaker == "activity":
+                continue        # Tool or progress row: not a reply, and never a turn boundary.
             is_user = speaker == "user"
             direct_row = speaker == "assistant"
         if is_user:
@@ -1681,14 +1755,44 @@ def current_turn_snapshot(page, context):
         if len(rows) > TURN_MESSAGE_LIMIT:
             raise ReplyReadLimit("本轮回复较多，尚未完整确认消息顺序；请稍后刷新，不会跳过中间内容。")
     if anchor is None:
+        if unverified:
+            # Without a confirmed human boundary nothing ties these rows to one turn.
+            raise ReplyReadLimit(unverified_reason(unverified[0]["node"]))
         if rows:
             raise UnloadedTurnAnchor("较早的用户消息尚未载入。")
-        return {"turn_id": "", "feed_id": feed_key, "rows": []}
+        return {"turn_id": "", "feed_id": feed_key, "rows": [], "unverified": []}
     turn_id = hashlib.sha256(json.dumps([context, feed_key, anchor], ensure_ascii=False).encode()).hexdigest()
     rows.reverse()
     if len({row["id"] for row in rows}) != len(rows):
         raise ReplyReadLimit("当前消息标记不唯一，请稍后刷新本轮回复。")
-    return {"turn_id": turn_id, "feed_id": feed_key, "rows": rows}
+    # Where each unattributed article sits: how many reply rows of this turn come before it.
+    unverified = [{"id": item["id"], "before": len(rows) - item["newer"], "node": item["node"]} for item in reversed(unverified)]
+    return {"turn_id": turn_id, "feed_id": feed_key, "rows": rows, "unverified": unverified}
+
+
+def preserved_turn_reply(snapshot, saved, context, empty):
+    """The reply already verified for this same turn, when a row of the turn cannot be attributed now.
+
+    Nothing is read or added: the cached rows were confirmed for this session and this human boundary
+    earlier, and they must still stand in the feed in the same order. Rows after the unattributed one
+    are left out, because that row may be a new human message that starts another turn.
+    """
+    cached = saved.get("rows", []) if (saved.get("context") == context and saved.get("turn_id") == snapshot["turn_id"]) else []
+    ordered = [row["id"] for row in snapshot["rows"]]
+    for item in reversed(snapshot["unverified"]):
+        ordered.insert(item["before"], item["id"])
+    kept = {row["id"] for row in cached}
+    unattributed = {item["id"] for item in snapshot["unverified"]}
+    still_there = [key for key in ordered if key not in unattributed or key in kept]
+    body = "\n\n".join(row["text"] for row in cached if row["text"])
+    if not body or [row["id"] for row in cached] != still_there[:len(cached)]:
+        # Nothing verified to keep: say so, with the shape of the newest row that could not be attributed.
+        raise ReplyReadLimit(unverified_reason(snapshot["unverified"][-1]["node"]))
+    confirm_page_context(context)
+    count = sum(bool(row["text"]) for row in cached)
+    return {**empty, "text": body, "code_blocks": [block for row in cached for block in row["code_blocks"]],
+            "reply_count": count, "message_count": count, "turn_id": snapshot["turn_id"], "read_status": "ready",
+            "partial": True, "preserved": True, "read_reason": TURN_PRESERVED_REASON}
 
 
 def turn_cache_directory():
@@ -1783,6 +1887,8 @@ def current_turn_reply(page, context):
                 if saved.get("context") == context and saved.get("rows"):
                     raise ReplyReadLimit("本轮消息起点暂未载入，请在 Ubuntu 显示当前对话后刷新。")
                 return {**empty, "read_reason": "当前会话还没有本轮 Claude 回复。"}
+            if snapshot["unverified"]:
+                return preserved_turn_reply(snapshot, saved, context, empty)
             rows = snapshot["rows"]
             cached = saved.get("rows", []) if (saved.get("context") == context
                      and saved.get("turn_id") == snapshot["turn_id"]) else []
@@ -1807,7 +1913,8 @@ def current_turn_reply(page, context):
             # The next poll refreshes this prefix's mutable tail, then continues immediately after it.
             ids = [row["id"] for row in rows[:len(captured)]]
             later_ids = [row["id"] for row in after["rows"]]
-            if after["turn_id"] != snapshot["turn_id"] or later_ids[:len(ids)] != ids:
+            if after["turn_id"] != snapshot["turn_id"] or later_ids[:len(ids)] != ids or any(
+                    item["before"] < len(ids) for item in after["unverified"]):
                 raise ReplyReadLimit("本轮消息已变化，请刷新重新确认顺序。")
             if any(old["signature"] != new["signature"] for old, new in zip(rows[:len(captured) - 1], after["rows"])):
                 raise ReplyReadLimit("本轮较早消息的结构正在变化，请刷新重新确认内容。")

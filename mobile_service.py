@@ -977,7 +977,9 @@ class MobileBridge:
                           "awaiting_input": awaiting_input, "question": (question or {}) if awaiting_input else None,
                           "updated_at": time.time(), "error": "",
                           "read_status": "waiting_input" if awaiting_input else reply.get("read_status") or ("ready" if raw else "empty"),
-                          "read_reason": reply.get("read_reason", ""), "scope": scope, "message_count": count, "turn_id": turn_id}
+                          "read_reason": reply.get("read_reason", ""), "scope": scope, "message_count": count, "turn_id": turn_id,
+                          # Kept from an earlier read of this same turn while one of its rows cannot be attributed.
+                          "preserved": reply.get("preserved") is True}
             self.code_blocks = [value for value in reply.get("code_blocks", []) if isinstance(value, str)]
             if self.target.get("context") == expected_context:
                 if awaiting_input:

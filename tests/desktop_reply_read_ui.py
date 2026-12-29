@@ -88,6 +88,18 @@ def main():
             assert "Current native task" in window.target_action.text()
             assert not window.reply_read_status and not window.reply_read_error
 
+            # A reply the helper kept from an earlier read of this same turn stays on screen and says why.
+            kept_reason = "本轮有一条消息的归属尚未确认，已保留此前确认的本轮回复；确认后会继续补齐。"
+            window.accept_reply({"context": current, "mode": "Code", "turn_id": "c" * 64, "text": "Only the latest reply",
+                                 "read_status": "ready", "partial": True, "preserved": True, "read_reason": kept_reason,
+                                 "generating": True})
+            assert window.reply_original == "Only the latest reply" and kept_reason in window.reply_translation_status.text()
+            assert window.terminal.toPlainText().strip() == "Only the latest reply"
+            # An ordinary read with text shows no leftover status, and only a real flag counts.
+            window.accept_reply({"context": current, "mode": "Code", "turn_id": "c" * 64, "text": "Only the latest reply",
+                                 "read_status": "ready", "preserved": "yes", "read_reason": kept_reason})
+            assert not window.reply_read_status
+
             # An empty latest assistant message is visible as a state, not a blank generic box.
             state["empty"] = True
             window.refresh(quiet=True)

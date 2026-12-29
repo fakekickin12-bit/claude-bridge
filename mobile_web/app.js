@@ -1762,6 +1762,10 @@
     } else if (!readError && reply.read_status === "empty") {
       status = reply.read_reason || "当前会话还没有 Claude 回复。";
     }
+    if (!readError && reply.preserved === true && reply.read_reason) {
+      // The reply is the one verified earlier for this turn; say why it is not growing.
+      status = status ? `${reply.read_reason} · ${status}` : reply.read_reason;
+    }
     if (!readError && !reply.loading && reply.awaiting_input === true) {
       const waiting = "Claude 正在等待你选择，请到 Ubuntu 查看并操作。";
       status = status ? `${waiting} · ${status}` : waiting;
