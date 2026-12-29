@@ -174,6 +174,64 @@ with tempfile.TemporaryDirectory(prefix="bridge-turn-activity-") as directory, \
     assert d.turn_article_speaker(tool_labelled(), spent)[0] == "activity" and spent[0] < 0
     assert d.turn_article_speaker(tool_status(), spent)[0] is None
 
+    # --- Output and file-change cards ---------------------------------------------------------------------
+    def file_card(kind):
+        # Only a card announced as Claude's is read; the text of every other shape must never be touched.
+        words = (lambda value: Node("static", value)) if kind == "labelled article" else private
+        files = Node("list", children=[Node("list item", children=[words("src/synthetic_module.py +12 −3")])])
+        diff = Node(attrs=["tag:pre"], children=[words("+ synthetic added line")])
+        controls = Node("tool bar", children=[Node("push button", "View changes"), Node("push button", "Open")])
+        if kind == "labelled article":          # an article announced to screen readers as Claude's
+            return Node("article", children=[Node("heading", "Claude edited 2 files", ["class:sr-only"]), files, diff, controls])
+        if kind == "status article":            # an article that carries Code's tool status
+            return Node("article", children=[Node(attrs=["class:group/status"], children=[private("2 files changed")]), files, diff, controls])
+        if kind == "row":                       # a card inside a message row, with no reply text of its own
+            return Node(attrs=["class:group/message-row"], children=[Node(attrs=["class:group/status"], children=[private("2 files changed")]), controls])
+        if kind == "section":                   # a plain container between the rows
+            return Node(children=[Node(children=[Node("toggle button", "2 files changed"), controls])])
+        return Node("article", children=[Node(children=[Node("toggle button", "2 files changed"), files, diff, controls])])   # unfamiliar
+
+    for kind in ("labelled article", "status article", "row", "section"):
+        card_prompt = human(attachments=2)
+        cards, _ = page_with([human("You said: an older task"), row("Older reply"), card_prompt, row("Reply before the card."),
+                              tool_status(), file_card(kind), row("Reply after the card."), file_card(kind)])
+        read = d.current_turn_reply(cards, format(ord(kind[0]), "x") * 32)
+        assert read["read_status"] == "ready" and not read["partial"] and not read.get("preserved") and not read.get("provisional"), (kind, read)
+        assert "Older reply" not in read["text"], kind
+        if kind == "labelled article":
+            # Announced as Claude's and holding text of its own: its content belongs to the reply, in place.
+            listed = "• src/synthetic_module.py +12 −3\n+ synthetic added line"
+            assert read["text"] == "Reply before the card.\n\n" + listed + "\n\nReply after the card.\n\n" + listed, read["text"]
+            assert read["code_blocks"] == ["+ synthetic added line"] * 2
+        else:
+            assert read["text"] == "Reply before the card.\n\nReply after the card." and read["message_count"] == 2, (kind, read)
+
+    # A card of a shape this version cannot attribute is never guessed at, and never blanks the panel:
+    # in the middle of the turn the replies after it are shown; at its end, the replies before it.
+    card_context = "6" * 64
+    before_card, after_card, card = row("Reply before the card."), row("Reply after the card."), file_card("unfamiliar")
+    old_turn = [human("You said: an older task"), row("Older reply")]
+    for node in old_turn:
+        node.forbidden = True
+    unfamiliar, unfamiliar_history = page_with([*old_turn, human(), before_card, card])
+    at_end = d.current_turn_reply(unfamiliar, card_context)
+    assert at_end["read_status"] == "ready" and at_end["text"] == "Reply before the card." and at_end["preserved"] is True
+    assert at_end["partial"] and "归属尚未确认" in at_end["read_reason"] and "toggle button" in at_end["read_reason"]
+    assert "2 files changed" not in at_end["read_reason"] and "synthetic_module" not in at_end["read_reason"], "Shape only, never its words"
+    unfamiliar_history.children.append(after_card)
+    leaf(before_card).secret = True
+    in_middle = d.current_turn_reply(unfamiliar, card_context)
+    assert in_middle["text"] == "Reply after the card." and in_middle["provisional"] is True and in_middle["partial"]
+    assert in_middle["turn_id"] != at_end["turn_id"] and "之后" in in_middle["read_reason"]
+    more = row("One more reply.")
+    unfamiliar_history.children.append(more)
+    assert d.current_turn_reply(unfamiliar, card_context)["text"] == "Reply after the card.\n\nOne more reply."
+    # A new prompt after it starts a new turn as always.
+    unfamiliar_history.children.extend([human("You said: the next task"), row("Next turn reply.")])
+    for node in (after_card, more, card):
+        node.forbidden = True
+    assert d.current_turn_reply(unfamiliar, card_context)["text"] == "Next turn reply."
+
     # --- A row that really is ambiguous ---------------------------------------------------------------
     turn_context = "e" * 64
     ask, one, two = human(), row("Verified one."), row("Verified two.")
@@ -181,60 +239,83 @@ with tempfile.TemporaryDirectory(prefix="bridge-turn-activity-") as directory, \
     verified = d.current_turn_reply(ambiguous_page, turn_context)
     assert verified["text"] == "Verified one.\n\nVerified two." and not verified.get("preserved")
     cache = cursors / (turn_context + ".json")
-    saved = cache.read_bytes()
-    unknown, later = unattributed(), row("Written after the unattributed row")
-    ambiguous_history.children.extend([unknown, later])
-    for node in (leaf(one), leaf(two), leaf(later)):
-        node.secret = True      # Nothing is read again, and nothing after the unattributed row is read at all.
+    # It appears at the end of the turn: the reply verified for this same turn stays, with a status.
+    unknown = unattributed()
+    ambiguous_history.children.append(unknown)
+    leaf(one).secret = True       # an already verified row is not read again; only the last one may have grown
     confirm.reset_mock()
     kept = d.current_turn_reply(ambiguous_page, turn_context)
     assert kept["read_status"] == "ready" and kept["text"] == verified["text"] and kept["turn_id"] == verified["turn_id"]
     assert kept["preserved"] is True and kept["partial"] is True and kept["message_count"] == 2
     assert "归属尚未确认" in kept["read_reason"] and "已保留" in kept["read_reason"]
-    assert "Written after" not in kept["text"] and cache.read_bytes() == saved, "The cursor is not advanced past an unattributed row"
     assert confirm.call_count == 1, "The session is confirmed before a kept reply is returned"
-    # The same holds when the unattributed row sits among the verified ones (it was attributable when they were read).
-    ambiguous_history.children.remove(unknown)
-    ambiguous_history.children.insert(2, unknown)
-    assert d.current_turn_reply(ambiguous_page, turn_context)["text"] == verified["text"]
-    ambiguous_history.children.remove(unknown)
-    ambiguous_history.children.insert(3, unknown)
     # A session change is still refused: nothing is returned for a page whose identity is not confirmed.
     with patch.object(d, "confirm_page_context", side_effect=d.DesktopError("Context changed")):
         refused = d.current_turn_reply(ambiguous_page, turn_context)
     assert refused["read_status"] == "unavailable" and refused["text"] == ""
-    # A verified row that vanished means the kept reply no longer matches what is on screen.
-    ambiguous_history.children.remove(one)
-    assert d.current_turn_reply(ambiguous_page, turn_context)["read_status"] == "unavailable"
-    ambiguous_history.children.insert(1, one)
+    # A reply then arrives after it. Whatever the row is, that reply is in the newest turn; the earlier
+    # rows are not joined to it, because the row may be a new prompt.
+    later = row("Written after the unattributed row")
+    ambiguous_history.children.append(later)
+    leaf(two).secret = True
+    newest = d.current_turn_reply(ambiguous_page, turn_context)
+    assert newest["text"] == "Written after the unattributed row" and newest["provisional"] is True
+    assert newest["turn_id"] != verified["turn_id"] and "Verified" not in newest["text"] and "Verified" not in cache.read_text()
 
-    # Once the row can be attributed as activity, reading resumes where it stopped: the last verified row is
-    # refreshed once (it may have grown) and the rows after it are added.
-    leaf(later).secret = leaf(two).secret = False
+    # Once the row can be attributed as activity, the whole turn is read again from its confirmed prompt.
+    leaf(one).secret = leaf(two).secret = False
     unknown.children.insert(0, Node("heading", "Claude used a tool", ["class:sr-only"]))
     resumed = d.current_turn_reply(ambiguous_page, turn_context)
     assert resumed["text"] == "Verified one.\n\nVerified two.\n\nWritten after the unattributed row"
-    assert not resumed.get("preserved") and resumed["turn_id"] == verified["turn_id"]
+    assert not resumed.get("preserved") and not resumed.get("provisional") and resumed["turn_id"] == verified["turn_id"]
 
     # If it turns out to be a new prompt instead, the reply is the new turn alone.
-    leaf(later).secret = False
     unknown.children[0] = Node("heading", "You said: next task", ["class:sr-only"])
     for node in (one, two):
         node.forbidden = True
     next_turn = d.current_turn_reply(ambiguous_page, turn_context)
-    assert next_turn["text"] == "Written after the unattributed row" and next_turn["turn_id"] != verified["turn_id"]
+    assert next_turn["text"] == "Written after the unattributed row" and next_turn["turn_id"] not in (verified["turn_id"], newest["turn_id"])
     assert "Verified" not in cache.read_text()
 
-    # With nothing verified for this turn there is nothing to keep: no text, and a status that says what was met.
-    fresh_page, _ = page_with([human(), row("Unverified so far."), unattributed(), row("Newest.")])
-    nothing = d.current_turn_reply(fresh_page, "f" * 64)
-    assert nothing["read_status"] == "unavailable" and nothing["text"] == "" and not nothing.get("preserved")
-    assert "归属尚未确认" in nothing["read_reason"] and "toggle button" in nothing["read_reason"]
-    assert "Details" not in nothing["read_reason"], "The status describes the row's shape, never its words"
-    assert not (cursors / ("f" * 64 + ".json")).exists()
+    # A reply article verified earlier that cannot be attributed for a moment (it is re-rendering): the reply
+    # verified for this same turn is kept as it was, and nothing is read.
+    chat_context = "7" * 64
+    first_article = Node("article", children=[Node("heading", "Claude responded", ["class:sr-only"]), paragraph("Chat part one.")])
+    second_article = Node("article", children=[Node("heading", "Claude responded", ["class:sr-only"]), paragraph("Chat part two.")])
+    chat_page, chat_history = page_with([human(), first_article, second_article])
+    chat = d.current_turn_reply(chat_page, chat_context)
+    assert chat["text"] == "Chat part one.\n\nChat part two."
+    heading = second_article.children.pop(0)
+    for article in (first_article, second_article):
+        article.children[-1].children[0].secret = True
+    saved = (cursors / (chat_context + ".json")).read_bytes()
+    held = d.current_turn_reply(chat_page, chat_context)
+    assert held["text"] == chat["text"] and held["preserved"] is True and held["turn_id"] == chat["turn_id"]
+    assert (cursors / (chat_context + ".json")).read_bytes() == saved, "The cursor is not rewritten from an unverified state"
+    # A verified row that vanished means the kept reply no longer matches what is on screen.
+    chat_history.children.remove(first_article)
+    assert d.current_turn_reply(chat_page, chat_context)["read_status"] == "unavailable"
+    chat_history.children.insert(1, first_article)
 
     # --- Older turns and other sessions never reach the reply -------------------------------------------
-    # An unattributed row between two turns: the newer rows are not joined to the older turn's reply.
+    # Another session is never given this session's kept reply: it gets only what its own page verifies now,
+    # the part before the unattributed row, and never "part two", which exists only in this session's cursor.
+    first_article.children[-1].children[0].secret = False
+    other_session = d.current_turn_reply(chat_page, "4" * 64)
+    assert other_session["text"] == "Chat part one." and other_session["preserved"] is True
+    assert other_session["turn_id"] != chat["turn_id"] and "part two" not in other_session["text"]
+    # Not even when this session's cursor file is put under the other session's name.
+    (cursors / ("4" * 64 + ".json")).write_bytes(saved)
+    crossed = d.current_turn_reply(chat_page, "4" * 64)
+    assert crossed["text"] == "Chat part one." and "part two" not in crossed["text"]
+    (cursors / ("4" * 64 + ".json")).unlink()
+    # Nor does a cursor of the same session but another turn count: same words, another conversation state.
+    twin_article = Node("article", children=[paragraph("Chat part one.")])
+    twin, _ = page_with([human(), twin_article])
+    assert d.current_turn_reply(twin, chat_context)["read_status"] == "unavailable"
+    second_article.children.insert(0, heading)
+
+    # An unattributed row between two turns: the newer reply is never joined to the older turn's reply.
     first_prompt, first_reply = human("You said: turn one"), row("Turn one reply")
     two_turns, two_history = page_with([first_prompt, first_reply])
     session = "1" * 64
@@ -243,37 +324,35 @@ with tempfile.TemporaryDirectory(prefix="bridge-turn-activity-") as directory, \
     mounting = Node("article", children=[Node(children=[Node("push button", "Edit")])])      # the next prompt, bubble not mounted yet
     newer = row("Turn two reply")
     two_history.children.extend([mounting, newer])
+    first_reply.forbidden = first_prompt.forbidden = True      # the older turn is not even looked at
     between = d.current_turn_reply(two_turns, session)
-    assert between["text"] == "Turn one reply" and between["turn_id"] == turn_one["turn_id"] and between["preserved"] is True
-    assert "Turn two reply" not in between["text"], "Rows after a possible boundary are never added to the kept turn"
-    # Without a verified reply for that turn, an older reply is not shown as the current one.
-    unseen, _ = page_with([human("You said: turn one"), row("Turn one reply"), Node("article", children=[paragraph("Bare article")]),
-                           row("Turn two reply")])
-    hidden = d.current_turn_reply(unseen, "2" * 64)
-    assert hidden["read_status"] == "unavailable" and hidden["text"] == "" and hidden["turn_id"] == ""
-    # The prompt then mounts: only the new turn is returned.
+    assert between["text"] == "Turn two reply" and between["provisional"] is True and between["turn_id"] != turn_one["turn_id"]
+    # The prompt then mounts: still only the new turn, now under its confirmed identity.
     mounting.children.insert(0, Node(attrs=["class:group/bubble"], children=[private("Turn two words")]))
-    first_reply.forbidden = first_prompt.forbidden = True
     turn_two = d.current_turn_reply(two_turns, session)
-    assert turn_two["text"] == "Turn two reply" and turn_two["turn_id"] != turn_one["turn_id"] and not turn_two.get("preserved")
+    assert turn_two["text"] == "Turn two reply" and not turn_two.get("provisional") and not turn_two.get("preserved")
+    assert turn_two["turn_id"] not in (turn_one["turn_id"], between["turn_id"])
+    # A prompt that is still mounting with no reply after it: the previous turn's reply is shown only as
+    # what it is, the verified reply before the unattributed row, under that turn's own identity.
+    first_reply.forbidden = first_prompt.forbidden = False
+    waiting, waiting_history = page_with([human("You said: turn one"), row("Turn one reply"),
+                                          Node("article", children=[Node(children=[Node("push button", "Edit")])])])
+    shown = d.current_turn_reply(waiting, "2" * 64)
+    assert shown["text"] == "Turn one reply" and shown["preserved"] is True and shown["partial"] and "归属尚未确认" in shown["read_reason"]
 
-    # Another session with the same visible rows has its own cursor: a kept reply never crosses sessions.
-    mine, mine_history = page_with([human(), row("Session A reply")])
-    assert d.current_turn_reply(mine, "3" * 64)["text"] == "Session A reply"
-    mine_history.children.append(unattributed())
-    assert d.current_turn_reply(mine, "3" * 64)["preserved"] is True
-    other_session = d.current_turn_reply(mine, "4" * 64)
-    assert other_session["read_status"] == "unavailable" and other_session["text"] == ""
-    assert not (cursors / ("4" * 64 + ".json")).exists()
-    # Nor does a cursor of the same session but another turn (another feed or boundary) count.
-    twin, twin_history = page_with([human(), row("Session A reply"), unattributed()])
-    foreign = d.current_turn_reply(twin, "3" * 64)
-    assert foreign["read_status"] == "unavailable" and foreign["text"] == ""
+    # With nothing after the row and nothing before it, nothing is shown, and the status names its shape.
+    fresh_page, _ = page_with([human(), unattributed()])
+    nothing = d.current_turn_reply(fresh_page, "f" * 64)
+    assert nothing["read_status"] == "unavailable" and nothing["text"] == "" and not nothing.get("preserved")
+    assert "归属尚未确认" in nothing["read_reason"] and "toggle button" in nothing["read_reason"]
+    assert "Details" not in nothing["read_reason"], "The status describes the row's shape, never its words"
+    assert not (cursors / ("f" * 64 + ".json")).exists()
 
     # An unattributed row with no confirmed prompt before it ties nothing to a turn: no fallback to an older reply.
     loose, _ = page_with([row("Tail of some turn"), unattributed()])
     assert d.current_turn_reply(loose, "5" * 64)["read_status"] == "unavailable"
 
-print("Current turn activity checks passed: running turn with tool/command activity between replies, late and deep speaker "
-      "markers, Claude-side labels, boundary kept with status badges and budgets, unattributed row keeps the verified reply "
-      "with a status, resumes or resets once attributed, nothing verified shows nothing, older turns and other sessions never leak")
+print("Current turn activity checks passed: running turn with tool/command activity between replies, output and file-change "
+      "cards in five shapes, late and deep speaker markers, Claude-side labels, boundary kept with status badges and budgets, "
+      "an unattributed row shows only the side that is certain (after it, or the verified part before it) with a status, "
+      "resumes or resets once attributed, nothing certain shows nothing, older turns and other sessions never leak")

@@ -44,6 +44,7 @@ jobs:
           python tests/desktop_windows_ui.py
           python tests/desktop_notify_ui.py
           python tests/desktop_theme_ui.py
+          python tests/desktop_helper_update_ui.py
           python tests/desktop_themepacks_ui.py
           python tests/desktop_send_setup_ui.py
       - name: Windows desktop helper under Windows PowerShell
@@ -76,6 +77,7 @@ jobs:
           python tests/desktop_turn_checks.py
           python tests/desktop_turn_activity_checks.py
           python tests/desktop_cloud_send_checks.py
+          python tests/desktop_helper_revision_checks.py
           python tests/desktop_stream_checks.py
           python tests/desktop_capture_checks.py
           python tests/desktop_question_checks.py

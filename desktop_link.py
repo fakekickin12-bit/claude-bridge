@@ -16,7 +16,7 @@ import threading
 import time
 from pathlib import Path
 
-from core import BridgeError, RESOURCE_DIR
+from core import BridgeError, RESOURCE_DIR, helper_command
 
 TARGETS = {"ubuntu": "Ubuntu", "windows": "Windows"}
 DESKTOP_ACTIONS = {"desktop_frame", "desktop_input", "desktop_input_status", "desktop_close"}
@@ -25,7 +25,6 @@ HANDSHAKE_SECONDS = 6
 RETRY_SECONDS = 600
 WINDOWS_HELPER = "windows_desktop.ps1"
 WINDOWS_FOLDER = "ClaudeBridge"
-UBUNTU_SERVE = 'python3 "$HOME/.local/share/claude-bridge/remote.py" --desktop-serve'
 
 
 def host_name(value):
@@ -172,7 +171,9 @@ class DesktopLink:
         self.retry_at = 0.0
 
     def serve_command(self):
-        return windows_serve_command() if self.target == "windows" else UBUNTU_SERVE
+        # The Ubuntu helper is started only at the revision this program carries. An older or different one
+        # answers without the greeting, so requests go one at a time through the client that updates it.
+        return windows_serve_command() if self.target == "windows" else helper_command("--desktop-serve")
 
     def _channel(self, connection):
         key = json.dumps(connection, sort_keys=True, ensure_ascii=False)

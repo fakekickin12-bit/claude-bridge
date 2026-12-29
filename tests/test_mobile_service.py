@@ -1697,3 +1697,20 @@ def test_reply_kept_by_the_helper_reaches_the_phone_with_its_status(backend):
     backend.remote.reply.update(preserved="yes")
     assert run(backend, mobile.JobRequest(id=uuid.uuid4().hex, action="match_current"))["state"] == "submitted"
     assert backend.service.reply["preserved"] is False
+
+
+def test_a_helper_that_needs_updating_stops_the_send_before_anything_is_delivered(backend):
+    """The SSH client refuses to use an Ubuntu helper of another revision; the phone's draft stays a draft."""
+    original = backend.remote.action
+
+    def outdated(action, **values):
+        if action == "check_ready":
+            raise core.HelperUpdateError("Ubuntu 上的 Bridge 助手与本程序不一致，自动更新没有成功。草稿已保留。")
+        return original(action, **values)
+
+    backend.remote.action = outdated
+    job = run(backend, request("send", english="Synthetic instruction to keep", expected_context=CONTEXT, auto_enter=True))
+    assert job["state"] == "failed" and "助手" in job["error"]
+    assert backend.remote.count("send") == 0 and not backend.service.receipt_due
+    records = [json.loads(path.read_text(encoding="utf-8")) for path in (backend.directory / "history").glob("*.json")]
+    assert all(record.get("state") == "not_sent" for record in records), "Recorded, if at all, as not sent"

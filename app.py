@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
 
 from core import (APP_DIR, DATA_DIR, PRESETS, BridgeError, CodexTranslator, SSH, Translator, history_record, load_config,
                   delivery_fingerprint, effective_reasoning_effort, make_profile, protect_key,
-                  reasoning_options, save_config, send_fingerprint, unprotect_key, validate_text)
+                  reasoning_options, save_config, send_fingerprint, take_helper_notice, unprotect_key, validate_text)
 from media import build_bundle, check_cancel, compose_prompt, discard_bundle, kind, upload_bundle
 from drafts import DraftStore, history_references, new_draft_id
 import brand
@@ -2526,6 +2526,7 @@ class Window(QMainWindow):
             self.jobs.remove(job)
             self.statusBar().clearMessage()
             done(result)
+            self.show_helper_notice()
             self.flush_pending_capture()
         def failure(error):
             self.set_busy(False, "操作未完成")
@@ -2541,6 +2542,13 @@ class Window(QMainWindow):
         job.signals.done.connect(success)
         job.signals.failed.connect(failure)
         QThreadPool.globalInstance().start(job)
+
+    def show_helper_notice(self):
+        """Say once when the Ubuntu helper was brought to this program's revision during a request."""
+        notice = take_helper_notice(self.config["ssh"].get("host", ""))
+        if notice:
+            current = self.statusBar().currentMessage()
+            self.statusBar().showMessage(notice + ("　" + current if current else ""))
 
     def windows_host_ready(self):
         if self.config.get("windows", {}).get("host", "").strip():
@@ -2933,13 +2941,18 @@ class Window(QMainWindow):
 
     def setup_remote(self):
         client = SSH(self.config["ssh"])
-        self.job("正在配置 Ubuntu…", client.install,
-                 lambda r: self.statusBar().showMessage("Ubuntu 桌面连接已配置。请点击“打开 / 显示客户端”。"))
+        def done(result):
+            revision = str(result.get("helper_revision", ""))[:12]
+            self.statusBar().showMessage("Ubuntu 桌面连接已配置" + (f"，助手修订 {revision} 已核对" if revision else "")
+                                         + "。请点击“打开 / 显示客户端”。")
+        self.job("正在配置 Ubuntu…", client.install, done)
 
     def probe(self):
         def done(result):
             mode = "Claude Code" if result.get("mode") == "Code" else "Claude Chat"
-            self.statusBar().showMessage(f"SSH 已连接 · {mode} · {result.get('reason', '客户端已连接')}")
+            helper = ("Ubuntu 助手尚未更新到本程序的修订，请点击“配置 Ubuntu”" if result.get("helper_unverified") is True else
+                      "助手修订 " + str(result.get("helper_revision", ""))[:12] + " 已核对" if result.get("helper_revision") else "")
+            self.statusBar().showMessage(f"SSH 已连接 · {mode} · {result.get('reason', '客户端已连接')}" + (" · " + helper if helper else ""))
         self.job("正在测试 SSH…", lambda: SSH(self.config["ssh"]).action("probe"), done)
 
     def start(self):
@@ -3143,7 +3156,8 @@ class Window(QMainWindow):
         self.reply_generating = bool(result.get("generating", False)) and not self.reply_awaiting_input
         self.reply_read_error = ""
         # A reply kept from an earlier read of this same turn says so, even though there is text to show.
-        kept = result.get("preserved") is True and isinstance(result.get("read_reason"), str) and result["read_reason"]
+        kept = ((result.get("preserved") is True or result.get("provisional") is True)
+                and isinstance(result.get("read_reason"), str) and result["read_reason"])
         self.reply_read_status = kept or ("" if self.reply_original or self.reply_awaiting_input else result.get("read_reason") or (
             "Claude 正在处理当前任务，暂未返回正文…" if self.reply_generating else "当前会话暂未读到 Claude 回复。"))
         self.terminal.setPlaceholderText(("Claude 正在等待你选择，具体选项暂未读到。请到 Ubuntu 查看并操作。"

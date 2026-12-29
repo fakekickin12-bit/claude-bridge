@@ -1651,7 +1651,8 @@ def accessible_key(node):
 TURN_ARTICLE_NODES = 256
 TURN_CLASSIFY_LIMIT = 6000
 TURN_UNVERIFIED_REASON = "本轮有一条消息的归属尚未确认（可能是工具活动，或尚未载入完的新消息），请稍后刷新本轮回复。"
-TURN_PRESERVED_REASON = "本轮有一条消息的归属尚未确认，已保留此前确认的本轮回复；确认后会继续补齐。"
+TURN_PRESERVED_REASON = "本轮有一条消息的归属尚未确认，已保留它之前确认的本轮回复；确认后会继续补齐。"
+TURN_PROVISIONAL_REASON = "本轮有一条消息的归属尚未确认，只显示它之后的回复；确认后会补上之前的部分。"
 
 
 def turn_article_speaker(article, budget=None):
@@ -1753,10 +1754,12 @@ def unverified_reason(snapshot_or_article, base=TURN_UNVERIFIED_REASON):
 def current_turn_snapshot(page, context):
     """Read reverse structural metadata only, stopping at the newest native human message.
 
-    Besides the reply rows, the result lists the articles that could not be attributed
-    ("unverified"). Such a row may be tool activity or a human message that is still mounting, so
-    the scan still goes on to the confirmed human boundary to identify the turn, and the caller
-    reads nothing across it.
+    An article that cannot be attributed may be an output card or a human message that is still
+    mounting, so nothing is ever read across it:
+    - with replies after the newest such article, those replies are the turn ("provisional"): whatever
+      the article is, they come after any possible boundary. The scan stops there, at that article.
+    - otherwise the scan goes on to the confirmed human boundary to identify the turn, and the result
+      lists the unattributed articles ("unverified") so the caller keeps to the rows before the first.
     """
     feeds = [node for node, role, attrs in reply_metadata_nodes(page, reverse=True, prune_feeds=True)
              if message_feed(node, role, attrs)]
@@ -1764,7 +1767,7 @@ def current_turn_snapshot(page, context):
         raise ReplyReadLimit("当前会话的消息列表尚未载入，请稍后刷新。")
     feed = feeds[0]
     feed_key = accessible_key(feed)
-    rows, anchor, unverified, budget = [], None, [], [TURN_CLASSIFY_LIMIT]
+    rows, anchor, unverified, budget, provisional = [], None, [], [TURN_CLASSIFY_LIMIT], None
     for node, role, attrs in reply_metadata_nodes(feed, reverse=True, limit=TURN_METADATA_LIMIT, turn_boundaries=True):
         classes = attrs.get("class", "").split()
         is_user = "group/bubble" in classes or "bg-[var(--cds-bg-user-message)]" in classes
@@ -1773,6 +1776,9 @@ def current_turn_snapshot(page, context):
         if role == "article":
             speaker, label_hash = turn_article_speaker(node, budget)
             if speaker is None:
+                if rows and not unverified:
+                    anchor, provisional = [accessible_key(node), "unverified"], node
+                    break
                 unverified.append({"id": accessible_key(node), "newer": len(rows), "node": node})
                 continue
             if speaker == "activity":
@@ -1797,14 +1803,19 @@ def current_turn_snapshot(page, context):
             raise ReplyReadLimit(unverified_reason(unverified[0]["node"]))
         if rows:
             raise UnloadedTurnAnchor("较早的用户消息尚未载入。")
-        return {"turn_id": "", "feed_id": feed_key, "rows": [], "unverified": []}
+        return {"turn_id": "", "feed_id": feed_key, "rows": [], "unverified": [], "provisional": None}
     turn_id = hashlib.sha256(json.dumps([context, feed_key, anchor], ensure_ascii=False).encode()).hexdigest()
     rows.reverse()
     if len({row["id"] for row in rows}) != len(rows):
         raise ReplyReadLimit("当前消息标记不唯一，请稍后刷新本轮回复。")
     # Where each unattributed article sits: how many reply rows of this turn come before it.
     unverified = [{"id": item["id"], "before": len(rows) - item["newer"], "node": item["node"]} for item in reversed(unverified)]
-    return {"turn_id": turn_id, "feed_id": feed_key, "rows": rows, "unverified": unverified}
+    return {"turn_id": turn_id, "feed_id": feed_key, "rows": rows, "unverified": unverified, "provisional": provisional}
+
+
+def verified_rows(snapshot):
+    """The reply rows that can be read: all of them, or those before the first unattributed article."""
+    return snapshot["rows"][:snapshot["unverified"][0]["before"]] if snapshot["unverified"] else snapshot["rows"]
 
 
 def preserved_turn_reply(snapshot, saved, context, empty):
@@ -1924,13 +1935,16 @@ def current_turn_reply(page, context):
                 if saved.get("context") == context and saved.get("rows"):
                     raise ReplyReadLimit("本轮消息起点暂未载入，请在 Ubuntu 显示当前对话后刷新。")
                 return {**empty, "read_reason": "当前会话还没有本轮 Claude 回复。"}
-            if snapshot["unverified"]:
-                return preserved_turn_reply(snapshot, saved, context, empty)
-            rows = snapshot["rows"]
+            limited = bool(snapshot["unverified"])
+            rows = verified_rows(snapshot)
             cached = saved.get("rows", []) if (saved.get("context") == context
                      and saved.get("turn_id") == snapshot["turn_id"]) else []
             aligned = bool(cached and len(cached) <= len(rows)
                            and [row["id"] for row in cached] == [row["id"] for row in rows[:len(cached)]])
+            if limited and (not rows or cached and not aligned):
+                # Nothing readable before the unattributed article, or it now sits among rows verified
+                # earlier: keep what was verified for this turn, or say plainly that there is nothing.
+                return preserved_turn_reply(snapshot, saved, context, empty)
             if cached and not aligned:
                 raise ReplyReadLimit("本轮消息有折叠、重排或尚未载入的部分，未跳过中间内容；请在 Ubuntu 显示完整本轮对话后刷新。")
             reusable = bool(aligned
@@ -1949,14 +1963,22 @@ def current_turn_reply(page, context):
             # Persist only a verified ordered prefix when a large turn needs more than one poll.
             # The next poll refreshes this prefix's mutable tail, then continues immediately after it.
             ids = [row["id"] for row in rows[:len(captured)]]
-            later_ids = [row["id"] for row in after["rows"]]
-            if after["turn_id"] != snapshot["turn_id"] or later_ids[:len(ids)] != ids or any(
-                    item["before"] < len(ids) for item in after["unverified"]):
+            after_rows = verified_rows(after)
+            later_ids = [row["id"] for row in after_rows]
+            if after["turn_id"] != snapshot["turn_id"] or later_ids[:len(ids)] != ids:
                 raise ReplyReadLimit("本轮消息已变化，请刷新重新确认顺序。")
-            if any(old["signature"] != new["signature"] for old, new in zip(rows[:len(captured) - 1], after["rows"])):
+            if any(old["signature"] != new["signature"] for old, new in zip(rows[:len(captured) - 1], after_rows)):
                 raise ReplyReadLimit("本轮较早消息的结构正在变化，请刷新重新确认内容。")
             partial = (len(later_ids) != len(ids)
-                       or bool(ids and rows[len(ids) - 1]["signature"] != after["rows"][len(ids) - 1]["signature"]))
+                       or bool(ids and rows[len(ids) - 1]["signature"] != after_rows[len(ids) - 1]["signature"]))
+            # An unattributed article in the turn: what is shown is one side of it only, and says so.
+            notice, flags = "", {}
+            if limited or bool(after["unverified"]):
+                unknown = (after["unverified"] or snapshot["unverified"])[0]["node"]
+                notice, flags = unverified_reason(unknown, TURN_PRESERVED_REASON), {"preserved": True}
+            elif snapshot["provisional"] is not None:
+                notice, flags = unverified_reason(snapshot["provisional"], TURN_PROVISIONAL_REASON), {"provisional": True}
+            partial = partial or bool(flags)
             confirm_page_context(context)
             write_turn_cache(directory, cache_path, {"schema": 1, "context": context, "turn_id": snapshot["turn_id"],
                                                      "rows": captured, "updated_at": time.time()})
@@ -1964,8 +1986,8 @@ def current_turn_reply(page, context):
             blocks = [block for row in captured for block in row["code_blocks"]]
             count = sum(bool(row["text"]) for row in captured)
             return {**empty, "text": body, "code_blocks": blocks, "reply_count": count, "message_count": count,
-                    "turn_id": snapshot["turn_id"], "read_status": "ready" if body else "empty", "partial": partial,
-                    "read_reason": "已读取本轮连续回复，下一次继续补齐。" if partial else "" if body else "等待 Claude 输出本轮回复。"}
+                    "turn_id": snapshot["turn_id"], "read_status": "ready" if body else "empty", "partial": partial, **flags,
+                    "read_reason": notice or ("已读取本轮连续回复，下一次继续补齐。" if partial else "" if body else "等待 Claude 输出本轮回复。")}
     except UnloadedTurnAnchor:
         # Do not turn the mounted tail into a fabricated complete turn, or
         # mix it with the old cursor. Only return the one latest native reply.

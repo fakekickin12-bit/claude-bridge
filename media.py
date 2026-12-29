@@ -17,7 +17,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from core import BridgeError, DATA_DIR
+from core import BridgeError, DATA_DIR, helper_command
 
 VIDEO = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg", ".wmv", ".mts", ".m2ts", ".3gp", ".vob"}
 IMAGE = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".avif"}
@@ -210,7 +210,7 @@ def sweep_bundles(data_dir, max_age, now):
 def upload_file(client, batch_id, entry, cancel=None):
     request = {"session": client.config["session"], "batch_id": batch_id, "file_id": entry["id"]}
     encoded = base64.urlsafe_b64encode(json.dumps(request).encode()).decode()
-    command = 'python3 "$HOME/.local/share/claude-bridge/remote.py" --receive ' + encoded
+    command = helper_command("--receive", encoded)      # runs only on the helper revision this program carries
     path = Path(entry["path"])
     stat = path.stat()
     if (stat.st_size, stat.st_mtime_ns) != (entry["size"], entry["mtime_ns"]):
