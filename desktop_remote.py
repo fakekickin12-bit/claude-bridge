@@ -25,6 +25,16 @@ VERSION = "1.19.0"
 STOP_BUTTONS = {"Stop response", "Stop generating", "Stop", "Stop task"}
 CODE_LOCAL_SESSION = re.compile(r"/epitaxy/local_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/?", re.IGNORECASE)
 CODE_NEW_PATHS = {"/epitaxy", "/epitaxy/"}
+# An existing Code conversation that does not run on this computer (a Cloud session): one path segment
+# holding a typed identifier or a UUID. The address alone never makes a page a send target: the open
+# conversation is confirmed from the page as well (see cloud_conversation).
+CODE_CLOUD_SESSION = re.compile(
+    r"/epitaxy/(?!local_)(?:[a-z][a-z0-9]{1,23}_[a-z0-9]{8,128}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/?", re.IGNORECASE)
+CLOUD_SEND_LABELS = {"Send", "Send message", "Send prompt"}
+CLOUD_QUEUE_LABELS = {"Queue", "Queue message", "Queue prompt", "Add to queue"}
+CLOUD_READY_REASON = "可以向这个云端会话发送文字（仅文字，会话空闲时）"
+CLOUD_ATTACHMENT_REASON = "云端会话目前只支持发送文字；附件请在 Ubuntu 的 Claude 里添加。"
+CLOUD_BUSY_REASON = "云端会话正在运行；Bridge 只在它空闲时发送文字，不排队也不插入，请等它完成后再发。"
 sys.path.insert(0, str(TOOLS / "usr/lib/python3/dist-packages"))
 
 
@@ -191,9 +201,12 @@ def new_code_target(attrs, controls):
 
 def code_setup_reason(route, controls):
     """Why this Code page cannot receive an instruction yet, in terms the user can act on."""
+    if CODE_CLOUD_SESSION.fullmatch(route):
+        return ("云端会话尚未确认：还没有在这个页面上认出已打开的对话（消息列表、已有消息和输入框）。"
+                "请在 Ubuntu 显示这个会话的对话内容后再发送。")
     if route not in CODE_NEW_PATHS:
-        return ("当前 Code 页面不是这台 Ubuntu 上的本机会话（可能是云端会话或其他页面）。"
-                "请在 Ubuntu 打开一个本机会话，或用 Bridge 的「切换项目」进入已有会话。")
+        return ("当前 Code 页面不是可以发送的会话（不是这台 Ubuntu 上的本机会话，也不是已打开的云端会话）。"
+                "请在 Ubuntu 打开一个会话，或用 Bridge 的「切换项目」进入已有会话。")
     visible = [n.name for n in buttons(controls) if showing(n)]
     environments = [name[len("Environment: "):].strip() for name in visible if name.startswith("Environment: ")]
     folders = [name[len("Folder: "):].strip() for name in visible if name.startswith("Folder: ")]
@@ -208,6 +221,30 @@ def code_setup_reason(route, controls):
     if len(folders) > 1:
         return "Code 新会话里出现了多个项目目录选项，无法确认目标。请在 Ubuntu 查看后重试。"
     return f"Code 新会话选择的目录「{folders[0][:160]}」在这台 Ubuntu 上找不到或不是完整路径。请在 Ubuntu 重新选择项目目录。"
+
+
+def cloud_conversation(page, route, entry):
+    """True only for an open, existing Code conversation that is not a local session.
+
+    The address has to have the shape of a session, and the page has to show the conversation itself:
+    the native Prompt as the composer, exactly one message list, and a message in it. Anything else
+    under the Code tab stays an unknown page and is never sent to.
+    """
+    if not CODE_CLOUD_SESSION.fullmatch(route):
+        return False
+    try:
+        if (entry.getRoleName() != "entry" or entry.name != "Prompt"
+                or not {"tiptap", "ProseMirror"}.issubset(node_classes(entry)) or not showing(entry)):
+            return False
+        panel = code_panel(page)
+        feeds = [node for node, role, attrs in reply_metadata_nodes(panel, reverse=True, prune_feeds=True)
+                 if message_feed(node, role, attrs)]
+        if len(feeds) != 1:
+            return False
+        running_user_snapshot(panel)      # a human message or a reply row is mounted in that list
+        return True
+    except Exception:
+        return False
 
 
 def conversation_context(process_id, uri, new_target=None):
@@ -1998,7 +2035,10 @@ def status():
     state = entry.getState()
     enabled = state.contains(atspi.STATE_ENABLED) and state.contains(atspi.STATE_EDITABLE)
     approval = is_code and code_approval_pending(controls, entry)
-    session_ready = not is_code or bool(CODE_LOCAL_SESSION.fullmatch(route)) or new_target is not None
+    local_session = is_code and bool(CODE_LOCAL_SESSION.fullmatch(route))
+    cloud_session = is_code and not local_session and not new_session and cloud_conversation(page, route, entry)
+    session_kind = "local" if local_session else "cloud" if cloud_session else "new" if new_session else None
+    session_ready = not is_code or local_session or cloud_session or new_target is not None
     locked = desktop_locked()
     window_error = ""
     try:
@@ -2014,20 +2054,24 @@ def status():
                         and not question and not dialogs and not approval and not locked)
     input_ready = common_ready and not busy
     send_input_ready = common_ready and (not busy or running_input)
-    reason = "可以接收指令" if input_ready and visible else (
+    # A Cloud conversation takes text only, and only while it is idle: no queueing, no running insert.
+    cloud_busy = cloud_session and busy and common_ready
+    reason = (CLOUD_READY_REASON if cloud_session else "可以接收指令") if input_ready and visible else (
         "Ubuntu 桌面已锁定，请先解锁" if locked else
         QUESTION_WAIT_REASON if question is not None else
         code_setup_reason(route, controls) if not session_ready else
         "Claude Code 要求重新登录。请在 Ubuntu 点 Sign in again 完成验证。" if is_code and "Sign in again" in names else
         "Claude Code 正在等待你处理提问或权限请求" if approval else
+        CLOUD_BUSY_REASON if cloud_busy else
         "请查看客户端当前草稿、任务或弹窗" if not input_ready else window_error)
     send_ready = bool(send_input_ready and visible)
     send_reason = ("可以追加消息；当前任务会继续运行。" if send_ready and busy else
-                   "可以接收指令" if send_ready else
+                   (CLOUD_READY_REASON if cloud_session else "可以接收指令") if send_ready else
+                   CLOUD_BUSY_REASON if cloud_busy else
                    "当前客户端运行时追加消息入口尚未就绪，请到 Ubuntu 查看。" if busy and not running_input else reason)
     return {"context": context, "title": attrs.get("Title", "Claude"), "mode": mode, "draft": draft,
             "process_id": process_id, "new_session": new_session,
-            "setup_visible": setup_visible, "session_ready": bool(session_ready),
+            "setup_visible": setup_visible, "session_ready": bool(session_ready), "session_kind": session_kind,
             "workspace": new_target["workspace"] if new_target else None,
             "session_id": route if is_code and CODE_LOCAL_SESSION.fullmatch(route) else None,
             "attachments": attachments, "busy": busy, "dialogs": dialogs,
@@ -2039,8 +2083,10 @@ def status():
             "send_ready": send_ready, "send_input_ready": bool(send_input_ready), "send_reason": send_reason,
             "send_mode": "running_insert" if send_ready and busy else "idle" if send_ready else "unavailable",
             "running_input_capable": running_input,
-            "capabilities": {**native_attachment_capabilities(process_id, is_code, entry, controls, visible),
-                             "running_attachments": False},
+            "capabilities": ({"native_attachments": False, "attachment_reason": CLOUD_ATTACHMENT_REASON, "running_attachments": False}
+                             if cloud_session else
+                             {**native_attachment_capabilities(process_id, is_code, entry, controls, visible),
+                              "running_attachments": False}),
             "ready": input_ready and visible, "reason": reason,
             "model": next((n[7:] for n in names if n.startswith("Model: ")), "客户端当前设置")}
 
@@ -2078,7 +2124,7 @@ def check_ready(request):
             "busy": bool(state.get("busy")), "send_ready": True if for_send else bool(state.get("send_ready", state["ready"])),
             "send_reason": state.get("send_reason", state.get("reason", "")), "send_mode": state.get("send_mode", "idle"),
             "allow_running": bool(for_send and state.get("running_input_capable")),
-            **{key: state.get(key) for key in ("process_id", "new_session", "workspace", "session_id")}}
+            **{key: state.get(key) for key in ("process_id", "new_session", "workspace", "session_id", "session_kind")}}
 
 
 def code_submission_confirmed(initial, current, value):
@@ -2613,6 +2659,11 @@ def prepare_message_submission(initial, current, record, value, paths):
     """Read-only pre-submit checks; no Send/Return has been attempted here."""
     allow_running = initial.get("allow_running") is True
     running_delivery = bool(initial.get("busy") or current.get("busy"))
+    cloud = initial.get("session_kind") == "cloud"
+    if cloud and (running_delivery or paths):
+        error = DesktopError(CLOUD_ATTACHMENT_REASON if paths else CLOUD_BUSY_REASON)
+        error.not_submitted = True
+        raise error
     if running_delivery and (not allow_running or paths):
         error = DesktopError("当前运行时仅支持文字追加，已保留客户端草稿；原任务会继续运行。")
         error.not_submitted = True
@@ -2621,10 +2672,13 @@ def prepare_message_submission(initial, current, record, value, paths):
     page, attrs = document()
     is_code = initial.get("mode") == "Code"
     root = code_dock(composer(page, attrs)) if is_code else page
-    labels = ({"Send", "Send message", "Send prompt", "Queue", "Queue message", "Queue prompt", "Add to queue"}
+    labels = (CLOUD_SEND_LABELS if cloud else
+              {"Send", "Send message", "Send prompt", "Queue", "Queue message", "Queue prompt", "Add to queue"}
               if is_code else {"Send message"})
     for _ in range(20 if running_delivery else 200):
         pump_events()
+        if cloud and any(n.name in CLOUD_QUEUE_LABELS and showing(n) for n in buttons(root)):
+            raise DesktopError("云端会话现在只提供排队发送；Bridge 不向云端会话排队，已保留客户端草稿。")
         candidates = [n for n in buttons(root) if n.name in labels and showing(n)]
         if len(candidates) > 1:
             raise DesktopError("检测到多个发送按钮，已保留客户端草稿。")
@@ -2646,6 +2700,25 @@ def prepare_message_submission(initial, current, record, value, paths):
             or send_button is not None and not showing(send_button)):
         raise DesktopError("提交前客户端内容已改变，已停止发送。")
     baseline = None
+    if cloud:
+        # The same target is confirmed once more, and the newest message is noted as the witness:
+        # the receipt is this text appearing after it, which a later status read can also check.
+        if running_delivery or send_button is None or current.get("session_kind") != "cloud":
+            raise DesktopError(CLOUD_BUSY_REASON if running_delivery else "云端会话的发送按钮或会话状态已变化，已保留客户端草稿。")
+        application = app()
+        current_page, current_attrs = document(application)
+        if page_context(application, current_page, current_attrs) != initial["context"]:
+            raise DesktopError("云端会话目标已经变化，已保留草稿。")
+        try:
+            baseline = running_user_snapshot(code_panel(current_page))
+        except DesktopError:
+            raise DesktopError("云端会话的消息列表尚未就绪，无法核对发送结果，已保留客户端草稿。") from None
+        confirm_page_context(initial["context"])
+        record["running_submission"] = {"schema": 2 if baseline.get("anchor_kind") == "tail_row" else 1,
+                                        "process_id": initial["process_id"], **baseline,
+                                        "expected_text_sha256": normalized_message_hash(value)}
+        record["delivery_mode"] = "cloud_text"
+        return send_button, False, baseline
     if running_delivery:
         if not allow_running or paths:
             raise DesktopError("当前运行时仅支持文字追加，已保留客户端草稿。")
@@ -2689,6 +2762,12 @@ def send(request):
         except DesktopError as exc:
             exc.not_submitted = True
             raise
+        cloud = initial.get("session_kind") == "cloud"
+        if cloud and (request.get("attachment_batch") or initial.get("busy")):
+            # Text only, to an idle conversation: nothing has been loaded or submitted.
+            error = DesktopError(CLOUD_ATTACHMENT_REASON if request.get("attachment_batch") else CLOUD_BUSY_REASON)
+            error.not_submitted = True
+            raise error
         if initial.get("busy") and request.get("attachment_batch"):
             error = DesktopError("Claude 正在运行时请先追加文字；附件请等当前任务完成后再载入。")
             error.not_submitted = True
@@ -2740,7 +2819,10 @@ def send(request):
                     xcommand("key", "Return")
             elif not send_button.queryAction().doAction(0):
                 raise DesktopError("客户端未接受发送操作，请查看 Ubuntu。")
-            deadline = time.monotonic() + (45 if initial.get("new_session") else 20)
+            # A Cloud send is confirmed like a running insert: by the new human message with this text
+            # after the witnessed boundary, never by an emptied composer alone.
+            witnessed = running_delivery or cloud
+            deadline = time.monotonic() + (45 if initial.get("new_session") else 30 if cloud else 20)
             created_context = None
             while time.monotonic() < deadline:
                 time.sleep(.2)
@@ -2755,11 +2837,11 @@ def send(request):
                         raise DesktopError("首条消息提交后又切换了会话，结果未确认，请查看 Ubuntu。")
                     created_context = current["context"]
                 confirmed = (running_submission_confirmed(initial, current, record["running_submission"]["expected_text_sha256"], baseline)
-                             if running_delivery else code_submission_confirmed(initial, current, value) if is_code else
+                             if witnessed else code_submission_confirmed(initial, current, value) if is_code else
                              not current["draft"] and not current["attachments"])
                 if confirmed:
                     record["state"] = "submitted"
-                    if running_delivery:
+                    if witnessed:
                         record["submission_evidence"] = confirmed
                     if initial.get("new_session"):
                         record.update(initial_context=initial["context"], context=current["context"],
