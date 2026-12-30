@@ -77,6 +77,7 @@ jobs:
           python tests/desktop_turn_checks.py
           python tests/desktop_turn_activity_checks.py
           python tests/desktop_cloud_send_checks.py
+          python tests/desktop_new_session_checks.py
           python tests/desktop_helper_revision_checks.py
           python tests/desktop_stream_checks.py
           python tests/desktop_capture_checks.py

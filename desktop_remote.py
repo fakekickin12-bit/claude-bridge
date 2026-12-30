@@ -184,22 +184,112 @@ def code_dock(entry):
     raise DesktopError("Claude Code 的输入区尚未就绪。请检查当前会话。")
 
 
-def new_code_target(attrs, controls):
+# The current Claude layout keeps a new session's selectors in a footer beside the composer, under the same
+# primary shell: "Runs on: Local", "Folder: <display name>" (its path is in the button's native description)
+# and "Model: …". The older layout has "Environment: This computer" and "Folder: <path>" inside the dock.
+FOOTER_SELECTORS = ("Runs on: ", "Folder: ")
+FOOTER_CONTROLS = ("Runs on: ", "Folder: ", "Model: ", "Permissions: ", "Usage: ")
+LOCAL_RUNS_ON = "Local"
+PROMPT_BODY_BUTTONS = {"Add", "Talk to Claude"}
+
+
+def composer_shell(entry):
+    """The primary shell around this composer in the current layout: the entry sits in a rounded composer
+    under a tiles shell. None in the older layout, where everything is inside the dock."""
+    rounded, node = False, getattr(entry, "parent", None)
+    for _ in range(40):
+        if node is None:
+            return None
+        classes = node_classes(node)
+        rounded = rounded or "rounded-composer" in classes
+        if any("tiles-shell" in value for value in classes):
+            return node if rounded else None
+        node = getattr(node, "parent", None)
+    return None
+
+
+def footer_selectors(entry, dock):
+    """The run-location and folder selectors of the current layout, scoped to this composer's own footer.
+
+    Only buttons under the shell that holds this composer count, and only when they all sit in one visible
+    full-width footer that does not contain the prompt. Returns None when this is not the current layout or
+    the footer cannot be pinned down; otherwise the footer, its "Runs on" buttons and its "Folder" buttons.
+    """
+    shell = composer_shell(entry) if entry is not None else None
+    if shell is None:
+        return None
+    found = [node for node in buttons(shell) if showing(node) and node.name.startswith(FOOTER_SELECTORS)]
+    footers = []
+    for selector in found:
+        node = getattr(selector, "parent", None)
+        while node is not None and node != shell and "w-full" not in node_classes(node):
+            node = getattr(node, "parent", None)
+        if node is None or node == shell or not showing(node):
+            return None                               # a selector outside any footer of this shell
+        if node not in footers:
+            footers.append(node)
+    if len(footers) > 1 or footers and any(node == entry for node in walk(footers[0])):
+        return None
+    return {"footer": footers[0] if footers else None,
+            "runs": [node for node in found if node.name.startswith("Runs on: ")],
+            "folders": [node for node in found if node.name.startswith("Folder: ")]}
+
+
+def selector_folder(selector):
+    """The directory a folder selector stands for, from its native description, or None.
+
+    The label shows only a display name; the path is the button's accessible description. It is accepted
+    only as a whole path (absolute, or under ~/) of a directory that exists on this computer.
+    """
+    try:
+        described = selector.description
+    except Exception:
+        described = None
+    if not isinstance(described, str) or not described.strip():
+        described = node_attributes(selector).get("description", "")
+    described = described.strip()
+    if (not described or len(described) > 4096 or re.search(r"[\x00-\x1f\x7f]", described)
+            or not (described.startswith("/") or described == "~" or described.startswith("~/"))):
+        return None
+    try:
+        folder = Path(described).expanduser()
+        if not folder.is_absolute() or not folder.is_dir():
+            return None
+        return folder.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def new_code_target(attrs, controls, entry=None):
+    """The environment and folder a new Code session would start in, or None when they are not both
+    confirmed as a local run in an existing directory. The result is part of the conversation's identity."""
     if urlsplit(attrs["URI"]).path not in CODE_NEW_PATHS:
         return None
     visible = [n for n in buttons(controls) if showing(n)]
     environments = [n for n in visible if n.name.startswith("Environment: ")]
-    folders = [n for n in visible if n.name.startswith("Folder: ")]
-    if len(environments) != 1 or environments[0].name != "Environment: This computer" or len(folders) != 1:
+    if environments or entry is None:
+        folders = [n for n in visible if n.name.startswith("Folder: ")]
+        if len(environments) != 1 or environments[0].name != "Environment: This computer" or len(folders) != 1:
+            return None
+        folder = Path(folders[0].name[len("Folder: "):]).expanduser()
+        if not folder.is_absolute() or not folder.is_dir():
+            return None
+        return {"workspace": str(folder.resolve()),
+                "selector_ids": [node_attributes(n).get("id", "") for n in (environments[0], folders[0])]}
+    footer = footer_selectors(entry, controls)
+    if footer is None or len(footer["runs"]) != 1 or len(footer["folders"]) != 1:
         return None
-    folder = Path(folders[0].name[len("Folder: "):]).expanduser()
-    if not folder.is_absolute() or not folder.is_dir():
+    runs, selector = footer["runs"][0], footer["folders"][0]
+    if runs.name[len("Runs on: "):].strip() != LOCAL_RUNS_ON:
         return None
-    return {"workspace": str(folder.resolve()),
-            "selector_ids": [node_attributes(n).get("id", "") for n in (environments[0], folders[0])]}
+    folder = selector_folder(selector)
+    if folder is None:
+        return None
+    return {"workspace": str(folder), "environment": LOCAL_RUNS_ON, "folder": selector.name[len("Folder: "):].strip(),
+            "selector_ids": [node_attributes(n).get("id", "") for n in (runs, selector)]}
 
 
-def code_setup_reason(route, controls):
+def code_setup_reason(route, controls, entry=None):
     """Why this Code page cannot receive an instruction yet, in terms the user can act on."""
     if CODE_CLOUD_SESSION.fullmatch(route):
         return ("云端会话尚未确认：还没有在这个页面上认出已打开的对话（消息列表、已有消息和输入框）。"
@@ -209,6 +299,24 @@ def code_setup_reason(route, controls):
                 "请在 Ubuntu 打开一个会话，或用 Bridge 的「切换项目」进入已有会话。")
     visible = [n.name for n in buttons(controls) if showing(n)]
     environments = [name[len("Environment: "):].strip() for name in visible if name.startswith("Environment: ")]
+    if not environments and entry is not None and composer_shell(entry) is not None:
+        footer = footer_selectors(entry, controls)
+        if footer is None:
+            return "Code 新会话输入框下方的运行位置和项目目录选项无法唯一确认。请在 Ubuntu 查看后重试。"
+        runs = [node.name[len("Runs on: "):].strip() for node in footer["runs"]]
+        if not runs:
+            return "Code 新会话还没有选择运行环境。请在 Ubuntu 输入框下方把 Runs on 选为 Local 并选择项目目录，或用 Bridge 的「切换项目」进入已有会话。"
+        if len(runs) > 1:
+            return "Code 新会话里出现了多个运行环境选项，无法确认目标。请在 Ubuntu 查看后重试。"
+        if runs[0] != LOCAL_RUNS_ON:
+            return f"Code 新会话的运行位置是「{runs[0][:60]}」，Bridge 只向本机（Local）的新会话发送。请在 Ubuntu 把 Runs on 改为 Local。"
+        if not footer["folders"]:
+            return "Code 新会话还没有选择项目目录。请在 Ubuntu 选择项目文件夹，或用 Bridge 的「切换项目」进入已有会话。"
+        if len(footer["folders"]) > 1:
+            return "Code 新会话里出现了多个项目目录选项，无法确认目标。请在 Ubuntu 查看后重试。"
+        label = footer["folders"][0].name[len("Folder: "):].strip()
+        return (f"Code 新会话的项目「{label[:120]}」没有给出可核对的本机目录（路径缺失，或目录在这台 Ubuntu 上不存在）。"
+                "请在 Ubuntu 重新选择项目文件夹。")
     folders = [name[len("Folder: "):].strip() for name in visible if name.startswith("Folder: ")]
     if not environments:
         return "Code 新会话还没有选择运行环境。请在 Ubuntu 把环境选为 This computer 并选择项目目录，或用 Bridge 的「切换项目」进入已有会话。"
@@ -256,6 +364,7 @@ def conversation_context(process_id, uri, new_target=None):
 
 def code_approval_pending(dock, entry):
     # Code renders permission/questions inline beside the composer, rather than in dialogs.
+    shell = composer_shell(entry)
     for child in dock:
         if child is None or not showing(child):
             continue
@@ -272,6 +381,21 @@ def code_approval_pending(dock, entry):
                     and any(name.startswith("Model: ") for name in names)
                     and all(n.getRoleName() == "push button" and n.name.startswith(
                         ("Environment: ", "Folder: ", "Model: ", "Permissions: ", "Usage: ")) for n in controls)):
+                continue
+            # The current layout's ordinary footer: where it runs, the folder and the model, and nothing else.
+            if (any(name.startswith("Runs on: ") for name in names)
+                    and any(name.startswith("Model: ") for name in names)
+                    and all(n.getRoleName() == "push button" and n.name.startswith(FOOTER_CONTROLS) for n in controls)):
+                continue
+        if shell is not None:
+            # The current layout's prompt body: its own buttons beside the prompt (add, talk or send, stop)
+            # and the remove buttons of attachments on its shelf. Anything else there is a request.
+            controls = [n for n in nodes if n.getRoleName() in {
+                "push button", "toggle button", "radio button", "check box", "entry"} and showing(n)]
+            ordinary = PROMPT_BODY_BUTTONS | CLOUD_SEND_LABELS | CLOUD_QUEUE_LABELS | set(STOP_BUTTONS)
+            shelved = {id(n) for shelf in nodes if "epitaxy-attachment-shelf" in node_classes(shelf) for n in walk(shelf)}
+            if controls and all(n.getRoleName() == "push button" and (
+                    n.name in ordinary or n.name.startswith("Remove ") and id(n) in shelved) for n in controls):
                 continue
         if any(n.getRoleName() in {"push button", "toggle button", "radio button", "check box", "entry"}
                and showing(n) for n in nodes):
@@ -876,7 +1000,8 @@ def project_selection_id(kind, *parts):
 def page_context(application, page, attrs):
     target = None
     if code_page(attrs) and urlsplit(attrs["URI"]).path in CODE_NEW_PATHS:
-        target = new_code_target(attrs, code_dock(composer(page, attrs)))
+        entry = composer(page, attrs)
+        target = new_code_target(attrs, code_dock(entry), entry)
     return conversation_context(application.get_process_id(), attrs["URI"], target)
 
 
@@ -2028,8 +2153,13 @@ def status():
     process_id = application.get_process_id()
     route = urlsplit(attrs["URI"]).path
     new_session = is_code and route in CODE_NEW_PATHS
-    new_target = new_code_target(attrs, controls) if new_session else None
-    setup_visible = new_session and any(name.startswith("Environment: ") for name in names)
+    new_target = new_code_target(attrs, controls, entry) if new_session else None
+    if is_code:
+        # In the current layout the model and run-location buttons are in the footer beside the composer.
+        footer = footer_selectors(entry, controls)
+        if footer is not None and footer["footer"] is not None:
+            names += [n.name for n in buttons(footer["footer"]) if showing(n) and n.name not in names]
+    setup_visible = new_session and any(name.startswith(("Environment: ", "Runs on: ")) for name in names)
     context = conversation_context(process_id, attrs["URI"], new_target)
     question = pending_question(page) if is_code else None
     draft = text(entry).strip()
@@ -2081,7 +2211,7 @@ def status():
     reason = (CLOUD_READY_REASON if cloud_session else "可以接收指令") if input_ready and visible else (
         "Ubuntu 桌面已锁定，请先解锁" if locked else
         QUESTION_WAIT_REASON if question is not None else
-        code_setup_reason(route, controls) if not session_ready else
+        code_setup_reason(route, controls, entry) if not session_ready else
         "Claude Code 要求重新登录。请在 Ubuntu 点 Sign in again 完成验证。" if is_code and "Sign in again" in names else
         "Claude Code 正在等待你处理提问或权限请求" if approval else
         CLOUD_BUSY_REASON if cloud_busy else
@@ -2640,7 +2770,7 @@ def cleanup_attachment_draft(request):
             is_code = code_page(attrs)
             entry = composer(page, attrs)
             controls = code_dock(entry) if is_code else page
-            target = new_code_target(attrs, controls) if is_code and current.get("new_session") else None
+            target = new_code_target(attrs, controls, entry) if is_code and current.get("new_session") else None
             actual_context = conversation_context(current["process_id"], attrs["URI"], target)
             if actual_context != context or text(entry).strip() != draft:
                 raise DesktopError("移除附件前客户端会话或草稿已经变化，已停止清理。")
