@@ -5,12 +5,19 @@ import json
 import sys
 from pathlib import Path
 
+from types import SimpleNamespace
+
 import pytest
 
 import core
 
 HOST = "synthetic-host"
 OLD_REVISION = "0" * 64
+
+
+def piped(value):
+    """Standard input as the installer reads it: UTF-8 bytes, whatever the text encoding of the session is."""
+    return SimpleNamespace(buffer=io.BytesIO(json.dumps(value, ensure_ascii=False).encode("utf-8")))
 
 
 def sources(body="new reader"):
@@ -212,8 +219,9 @@ def test_still_different_after_a_reported_update_stops_instead_of_looping(client
     assert transport.count("install") == 1 and core.helper_status(HOST)["status"] == "failed"
 
 
-def test_a_helper_changed_by_someone_else_after_the_update_is_not_fought_over(client):
+def test_a_helper_changed_by_someone_else_after_the_update_is_not_fought_over(client, monkeypatch):
     transport = client.transport
+    monkeypatch.setattr(core.time, "monotonic", lambda: 100.0)      # a clock that does not move between requests
     transport.guard = [mismatch(), {"ok": True, "text": "ok"}, mismatch("5" * 64), mismatch("5" * 64), mismatch("5" * 64)]
     transport.install = [{"ok": True, "revision": client.revision, "previous": OLD_REVISION}]
     assert client.action("capture")["text"] == "ok"
@@ -267,7 +275,7 @@ def test_installer_puts_the_previous_files_back_when_the_result_is_not_what_was_
     receipt = folder / "desktop-deliveries" / ("a" * 32 + ".json")
     receipt.parent.mkdir()
     receipt.write_text('{"state": "submitting"}')
-    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"sources": sources(), "revision": "6" * 64})))
+    monkeypatch.setattr("sys.stdin", piped({"sources": sources(), "revision": "6" * 64}))
     with pytest.raises(SystemExit):
         exec(core.BOOTSTRAP, {})
     answer = json.loads(capsys.readouterr().out)
@@ -275,8 +283,16 @@ def test_installer_puts_the_previous_files_back_when_the_result_is_not_what_was_
     assert all((folder / name).read_bytes() == text.encode("utf-8") for name, text in previous.items())
     assert receipt.read_text() == '{"state": "submitting"}' and not list(folder.glob(".helper-*"))
 
+    # Text outside ASCII arrives intact even when the session's text encoding is not UTF-8.
+    chinese = {**sources(), "desktop_remote.py": 'VERSION = "1.27.17"\nREASON = "当前会话的消息列表尚未载入，请稍后刷新。"\n'}
+    monkeypatch.setattr("sys.stdin", piped({"sources": chinese, "revision": core.helper_revision(chinese)}))
+    exec(core.BOOTSTRAP, {})
+    assert json.loads(capsys.readouterr().out)["revision"] == core.helper_revision(chinese)
+    assert (folder / "desktop_remote.py").read_bytes() == chinese["desktop_remote.py"].encode("utf-8")
+    previous = chinese
+
     # With the right revision the same call replaces all three and reports what was there before.
-    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"sources": sources(), "revision": core.helper_revision(sources())})))
+    monkeypatch.setattr("sys.stdin", piped({"sources": sources(), "revision": core.helper_revision(sources())}))
     exec(core.BOOTSTRAP, {})
     answer = json.loads(capsys.readouterr().out)
     assert answer["ok"] and answer["revision"] == core.helper_revision(sources()) and answer["previous"] == core.helper_revision(previous)

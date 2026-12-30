@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -503,7 +504,8 @@ def delivery_fingerprint(text, batch, context, enter):
 
 HELPER_FILES = ("remote.py", "desktop_remote.py", "desktop_stream.py")
 
-# Installs the helper files on Ubuntu, under the helper's own input lock so a send in progress is never
+# Installs the helper files on Ubuntu. Its input is read as UTF-8 bytes whatever the session's locale is,
+# so the helper's text arrives exactly as it was sent. It works under the helper's own input lock so a send in progress is never
 # caught between two versions. Each file is written beside its target and moved into place. What ends
 # up on disk is hashed again; if that is not the revision that was sent, or anything fails on the way,
 # the previous files are put back. Nothing else in the helper's folder (receipts, cursors, uploads)
@@ -511,7 +513,7 @@ HELPER_FILES = ("remote.py", "desktop_remote.py", "desktop_stream.py")
 BOOTSTRAP = """import hashlib,json,os,pathlib,sys,tempfile
 try:import fcntl
 except ImportError:fcntl=None
-r=json.load(sys.stdin)
+r=json.loads(sys.stdin.buffer.read().decode('utf-8'))
 names=('remote.py','desktop_remote.py','desktop_stream.py')
 if sorted(r['sources'])!=sorted(names):raise ValueError('invalid helper')
 p=pathlib.Path.home()/'.local/share/claude-bridge'
@@ -587,6 +589,7 @@ HELPER_DEFER_LIMIT = 3
 HELPER_STATE = {}
 HELPER_LOCK = threading.Lock()        # guards HELPER_STATE; never held across an SSH call
 HELPER_INSTALL = threading.Lock()     # one update at a time, so two requests never both install
+HELPER_ORDER = itertools.count(1)     # the order of requests and installs; a clock is too coarse to tell them apart
 
 
 def helper_sources():
@@ -720,7 +723,7 @@ class SSH:
                 raise
             with HELPER_LOCK:
                 HELPER_STATE[self.host] = {"status": "current", "expected": revision, "installed": True, "revision": revision,
-                                           "installed_at": time.monotonic(), "previous": written.get("previous", "")}
+                                           "installed_at": next(HELPER_ORDER), "previous": written.get("previous", "")}
         result = self.action("setup", timeout=150)
         return {**result, "helper_revision": revision, "helper_previous": written.get("previous", "")}
 
@@ -729,10 +732,11 @@ class SSH:
 
     def action(self, action: str, timeout=30, **kwargs):
         """Ask the Ubuntu helper for one action, after confirming it is the helper this program carries."""
+        started = next(HELPER_ORDER)
         try:
             result = self.helper_action(action, timeout, kwargs)
         except HelperMismatch as mismatch:
-            mismatch.seen = time.monotonic()
+            mismatch.started = started
             if self.update_helper(mismatch, action) == "unverified":
                 # Only a receipt read or the connection test: the delivery it belongs to must stay traceable.
                 return {**self.helper_action(action, timeout, kwargs, legacy=True), "helper_unverified": True}
@@ -766,8 +770,8 @@ class SSH:
                 state = dict(HELPER_STATE.get(self.host, {}))
             if state.get("expected") != expected:
                 state = {}
-            if state.get("installed") and state.get("installed_at", 0) >= getattr(mismatch, "seen", 0):
-                return "updated"        # Another request of this program updated it while this one was waiting.
+            if state.get("installed") and state.get("installed_at", 0) > getattr(mismatch, "started", 0):
+                return "updated"        # Another request of this program updated it after this one had begun.
             if mismatch.files.get("remote.py") is None:
                 raise HelperUpdateError("Ubuntu 上还没有安装 Bridge 助手。请先点击「Ubuntu 客户端 → 配置 Ubuntu」。")
             blocked = ""
@@ -802,7 +806,7 @@ class SSH:
                     return "unverified"
                 raise HelperUpdateError(message) from None
             remember({"status": "current", "expected": expected, "installed": True, "revision": expected,
-                      "installed_at": time.monotonic(), "previous": written.get("previous", ""),
+                      "installed_at": next(HELPER_ORDER), "previous": written.get("previous", ""),
                       "notice": f"Ubuntu 上的 Bridge 助手已更新并核对：修订 {found} → {expected[:12]}。"})
             return "updated"
 
