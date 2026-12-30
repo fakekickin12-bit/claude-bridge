@@ -20,7 +20,8 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
 
 from core import (APP_DIR, DATA_DIR, PRESETS, BridgeError, CodexTranslator, SSH, Translator, history_record, load_config,
                   delivery_fingerprint, effective_reasoning_effort, make_profile, protect_key,
-                  reasoning_options, save_config, send_fingerprint, take_helper_notice, unprotect_key, validate_text)
+                  helper_revision, helper_sources, reasoning_options, save_config, send_fingerprint, take_helper_notice,
+                  unprotect_key, validate_text)
 from media import build_bundle, check_cancel, compose_prompt, discard_bundle, kind, upload_bundle
 from drafts import DraftStore, history_references, new_draft_id
 import brand
@@ -3427,7 +3428,22 @@ class Window(QMainWindow):
             event.accept()
 
 
+def report_helper(target):
+    """Write which Ubuntu helper this program carries: its revision and the hash of each file.
+
+    Used by the release checks to ask a built program, not its source tree, what it would install.
+    """
+    import hashlib
+    sources = helper_sources()
+    report = {"revision": helper_revision(sources), "frozen": bool(getattr(sys, "frozen", False)),
+              "files": {name: hashlib.sha256(text.encode("utf-8")).hexdigest() for name, text in sources.items()}}
+    Path(target).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--helper-revision":
+        return report_helper(sys.argv[2])
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)

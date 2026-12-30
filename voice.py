@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import wave
 from array import array
 from operator import add
@@ -152,17 +153,49 @@ def clean_text(value):
     return re.sub(r"[ \t]{2,}", " ", text).strip()
 
 
+def stop_process(process):
+    """Stop the recogniser and anything it started.
+
+    On Windows the configured program may be a .cmd or .bat that starts the real one; ending only the
+    first process would leave the recogniser running with the scratch folder open.
+    """
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True, timeout=15,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if process.poll() is None:
+        process.kill()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def remove_scratch(folder):
+    """Remove one recognition's scratch folder, waiting a moment for Windows to release its files."""
+    for _ in range(15):
+        shutil.rmtree(folder, ignore_errors=True)
+        if not folder.exists():
+            return
+        time.sleep(.2)
+
+
 def transcribe(data, settings, *, data_dir=None, cancel=None):
     """Return the spoken text of one 16 kHz mono WAV, using only the local program."""
     seconds = check_wav(data)
     binary, model, language = require(settings, data_dir)
     root = Path(data_dir or DATA_DIR) / "voice-runs"
     root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="voice-", dir=root) as directory:
+    # On Windows a file the recogniser still holds cannot be removed at once: cleanup is retried below
+    # and anything left is swept at the next start, so a locked file never turns into an error here.
+    with tempfile.TemporaryDirectory(prefix="voice-", dir=root, ignore_cleanup_errors=True) as directory:
         folder = Path(directory)
         (folder / "audio.wav").write_bytes(bytes(data))
         # Relative, ASCII-only file names: the program then never has to open a
         # scratch path that contains characters outside its code page.
+        stopped = False
         args = [binary, "-m", model, "-f", "audio.wav", "-l", language, "-nt", "-np", "-sns",
                 "-otxt", "-of", "text", "-t", str(max(1, min(8, (os.cpu_count() or 4) - 1)))]
         try:
@@ -174,10 +207,13 @@ def transcribe(data, settings, *, data_dir=None, cancel=None):
                                  "语音识别超时。可在「设置 → 语音输入」换用更小的模型。")
                 finally:
                     if process.poll() is None:
-                        process.kill()
-                        process.wait(timeout=10)
+                        stop_process(process)
+                        stopped = True
         except OSError:
             raise BridgeError("语音识别程序无法启动，请检查「设置 → 语音输入」中的程序路径。") from None
+        finally:
+            if stopped:
+                remove_scratch(folder)
         result = folder / "text.txt"
         if process.returncode or not result.is_file():
             raise BridgeError("语音识别未完成。请确认模型文件与程序版本匹配，且模型路径只包含英文字符。")

@@ -14,8 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import desktop_remote as d
 
 SHOWING, ENABLED, EDITABLE, SENSITIVE, FOCUSED = "showing", "enabled", "editable", "sensitive", "focused"
+VISIBLE, DEFUNCT = "visible", "defunct"      # a shown node is also visible; a node the client dropped is defunct and neither
 FAKE_ATSPI = SimpleNamespace(STATE_SHOWING=SHOWING, STATE_ENABLED=ENABLED, STATE_EDITABLE=EDITABLE, STATE_SENSITIVE=SENSITIVE,
-                             STATE_FOCUSED=FOCUSED, STATE_SELECTED="selected", STATE_PRESSED="pressed", STATE_CHECKED="checked",
+                             STATE_VISIBLE=VISIBLE, STATE_DEFUNCT=DEFUNCT, STATE_FOCUSED=FOCUSED, STATE_SELECTED="selected", STATE_PRESSED="pressed", STATE_CHECKED="checked",
                              Registry=SimpleNamespace(getDesktop=lambda index: []))
 NEW = "https://claude.ai/epitaxy"
 CREATED = "https://claude.ai/epitaxy/local_12345678-1234-1234-1234-123456789abc"
@@ -46,7 +47,9 @@ class Node:
     def getAttributes(self): return self.attrs
     def getChildAtIndex(self, index): return self.children[index]
     def __iter__(self): return iter(self.children)
-    def getState(self): return SimpleNamespace(contains=lambda flag: flag in self.states)
+    def getState(self):
+        # Whatever is showing is also visible, so the fixture fits a helper that asks for either state.
+        return SimpleNamespace(contains=lambda flag: flag in self.states or flag == VISIBLE and SHOWING in self.states)
     def queryText(self): return SimpleNamespace(getText=lambda start, end: self.value)
     def queryCollection(self): raise RuntimeError("No native collection in a synthetic tree")
 
@@ -369,7 +372,17 @@ with tempfile.TemporaryDirectory(prefix="bridge-new-session-") as directory, pat
         error = refused(lambda: d.send({"request_id": "d4" * 16, "text": TEXT, "context": context, "enter": True, "attachment_batch": "f" * 32}))
         assert getattr(error, "not_submitted", False) is True and page.send_button.pressed == 0
         assert page.entry.value == TEXT and page.attachments() == ["synthetic-notes.txt"], "The draft and its attachment are still there"
-        assert ledger(root, "d4" * 16)["state"] in {"preparing", "pasted"}
+        # The receipt never claims a submission: either it stops at a pre-submit state, or says "not submitted" outright.
+        receipt = ledger(root, "d4" * 16)
+        assert receipt["state"] in {"preparing", "pasted", "not_submitted"} and receipt.get("not_submitted", True) is True
+        status = d.delivery_status({"request_id": "d4" * 16, "fingerprint": receipt["fingerprint"]})
+        assert status["completed"] is False and status["context"] == context
+        # A node the client has dropped (defunct) is not a selector: the target is then not confirmed.
+        page.folder.description, page.folder.name = str(project), "Folder: synthetic-project"
+        page.type("")
+        page.runs.states = {DEFUNCT}
+        assert not d.status()["session_ready"] and "还没有选择运行环境" in d.status()["reason"]
+        page.runs.states = {SHOWING, ENABLED, SENSITIVE}
 
     # --- After Send: a changed target or another first message is an unconfirmed result, never a resend --------
     for case in ("target changes", "other message"):

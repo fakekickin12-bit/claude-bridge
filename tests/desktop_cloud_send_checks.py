@@ -13,8 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import desktop_remote as d
 
 SHOWING, ENABLED, EDITABLE, SENSITIVE, FOCUSED = "showing", "enabled", "editable", "sensitive", "focused"
+VISIBLE, DEFUNCT = "visible", "defunct"      # a shown node is also visible; a node the client dropped is defunct and neither
 FAKE_ATSPI = SimpleNamespace(STATE_SHOWING=SHOWING, STATE_ENABLED=ENABLED, STATE_EDITABLE=EDITABLE, STATE_SENSITIVE=SENSITIVE,
-                             STATE_FOCUSED=FOCUSED, STATE_SELECTED="selected", STATE_PRESSED="pressed", STATE_CHECKED="checked",
+                             STATE_VISIBLE=VISIBLE, STATE_DEFUNCT=DEFUNCT, STATE_FOCUSED=FOCUSED, STATE_SELECTED="selected", STATE_PRESSED="pressed", STATE_CHECKED="checked",
                              Registry=SimpleNamespace(getDesktop=lambda index: []))
 LOCAL = "https://claude.ai/epitaxy/local_12345678-1234-1234-1234-123456789abc"
 CLOUD = "https://claude.ai/epitaxy/session_01SyntheticCloud0123456789"
@@ -42,7 +43,9 @@ class Node:
     def getAttributes(self): return self.attrs
     def getChildAtIndex(self, index): return self.children[index]
     def __iter__(self): return iter(self.children)
-    def getState(self): return SimpleNamespace(contains=lambda flag: flag in self.states)
+    def getState(self):
+        # Whatever is showing is also visible, so the fixture fits a helper that asks for either state.
+        return SimpleNamespace(contains=lambda flag: flag in self.states or flag == VISIBLE and SHOWING in self.states)
     def queryText(self): return SimpleNamespace(getText=lambda start, end: self.value)
     def queryCollection(self): raise RuntimeError("No native collection in a synthetic tree")
 

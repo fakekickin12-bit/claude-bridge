@@ -10,8 +10,12 @@ from types import SimpleNamespace
 import pytest
 
 import desktop_link
-import remote
 from core import BridgeError
+try:
+    import remote                     # the Ubuntu helper itself; it needs fcntl, so only Linux can load it
+except ImportError:
+    remote = None
+needs_helper = pytest.mark.skipif(remote is None, reason="The Ubuntu helper runs on Linux only")
 from desktop_link import DesktopLink, LineChannel, WindowsHost
 
 # A stand-in for the remote line session: started once, answers every request line.
@@ -146,6 +150,7 @@ def test_windows_host_without_helper_explains_what_to_do(server):
     assert "relay" in base64.b64decode(desktop_link.windows_serve_command().rsplit(" ", 1)[1]).decode("utf-16-le")
 
 
+@needs_helper
 def test_ubuntu_line_session_answers_each_request_like_a_single_one(monkeypatch):
     seen = []
 
@@ -213,6 +218,7 @@ def test_windows_installer_sends_the_helper_as_data_and_reads_a_plain_answer():
             WindowsHost({"host": bad})
 
 
+@needs_helper
 def test_ubuntu_helper_passes_on_why_a_page_cannot_receive_a_message(monkeypatch, capsys):
     import desktop_remote
 
