@@ -14,12 +14,14 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from release_bridge import static_release
+from core import HELPER_FILES, helper_revision
 
 LICENSE_URLS = {
     "LGPL-3.0.txt": "https://www.gnu.org/licenses/lgpl-3.0.txt",
     "GPL-3.0.txt": "https://www.gnu.org/licenses/gpl-3.0.txt",
 }
-BACKEND = ("core.py", "device_auth.py", "media.py", "mobile_service.py", "reply_translations.py",
+BACKEND = ("core.py", "device_auth.py", "media.py", "mobile_service.py", "reply_translations.py", "voice.py", "desktop_link.py",
+           "theme.py", "themepacks.py", "brand.py",
            "remote.py", "desktop_remote.py", "desktop_stream.py", "requirements-mobile.txt")
 DOCS = ("README.md", "LICENSE", "SECURITY.md", "THIRD_PARTY_NOTICES.md")
 
@@ -66,10 +68,25 @@ def main():
             raise RuntimeError("Do not package symlinks")
         if file.is_file():
             entries[file.relative_to(application).as_posix()] = file.read_bytes()
+    # The program and the phone backend must carry the same Ubuntu helper, the one in this source tree.
+    # A build left over from another checkout would otherwise ship an older helper under a current label.
+    revision = helper_revision()
+    try:
+        # Line endings do not count: the program reads these files as text, and a Windows checkout may use CRLF.
+        built = helper_revision({name: entries["_internal/" + name].decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+                                 for name in HELPER_FILES})
+    except KeyError as missing:
+        raise RuntimeError(f"The built program does not contain the Ubuntu helper file {missing}") from None
+    if built != revision:
+        raise RuntimeError("dist/ClaudeBridge was built from other sources: its Ubuntu helper is revision "
+                           f"{built[:12]}, this tree is {revision[:12]}. Rebuild ClaudeBridgePortable.spec first.")
     for name in DOCS:
         entries[name] = (ROOT / name).read_bytes()
     for name in BACKEND:
         entries["mobile-service/" + name] = (ROOT / name).read_bytes()
+    for file in sorted((ROOT / "themes").rglob("*")):   # theme packs shipped with the program, also for the phone page
+        if file.is_file() and not file.is_symlink():
+            entries["mobile-service/themes/" + file.relative_to(ROOT / "themes").as_posix()] = file.read_bytes()
     for file in (ROOT / "deploy_mobile").iterdir():
         if file.is_file() and file.suffix in {".py", ".md", ".json", ".bridge"}:
             entries["mobile-service/deploy_mobile/" + file.name] = file.read_bytes()
@@ -82,7 +99,7 @@ def main():
     info = {"application": "Claude Bridge", "source": "https://github.com/fakekickin12-bit/claude-bridge",
             "source_commit": commit.stdout.strip() if commit.returncode == 0 else "uncommitted",
             "built_at": datetime.now(timezone.utc).isoformat(), "python": sys.version.split()[0],
-            "dependencies": dependencies, "web_version": web_version,
+            "dependencies": dependencies, "web_version": web_version, "helper_revision": revision,
             "credentials_included": False, "configuration": "Create your own data folder on first use",
             "license_sources": LICENSE_URLS}
     entries["BUILD-INFO.json"] = (json.dumps(info, ensure_ascii=False, indent=2) + "\n").encode()

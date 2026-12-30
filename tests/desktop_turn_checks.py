@@ -144,9 +144,17 @@ with tempfile.TemporaryDirectory(prefix="bridge-turn-check-") as directory, \
     chat_result = d.current_turn_reply(chat_page, "c" * 64)
     assert chat_result["text"] == "Chat reply\n\necho ok\nnext" and chat_result["code_blocks"] == ["echo ok\nnext"]
 
-    # Unknown article metadata is not skipped across a possible user boundary.
-    unknown_page, _ = page_with([human(), Node("article", children=[paragraph("Unclassified")]), row("Newest")])
-    assert d.current_turn_reply(unknown_page, "d" * 64)["read_status"] == "unavailable"
+    # Unknown article metadata is not skipped across a possible user boundary: whatever that article is,
+    # only the replies after it are shown, flagged, and nothing before it is read.
+    before_unknown, unclassified = row("Before the unknown article"), Node("article", children=[paragraph("Unclassified")])
+    leaf(before_unknown).forbid_name = leaf(unclassified).forbid_name = True
+    unknown_page, _ = page_with([human(), before_unknown, unclassified, row("Newest")])
+    after_unknown = d.current_turn_reply(unknown_page, "d" * 64)
+    assert after_unknown["read_status"] == "ready" and after_unknown["text"] == "Newest" and after_unknown["message_count"] == 1
+    assert after_unknown["partial"] and after_unknown["provisional"] is True and "归属尚未确认" in after_unknown["read_reason"]
+    # With nothing after it and nothing verified before it, nothing is shown.
+    bare_page, _ = page_with([human(), Node("article", children=[paragraph("Unclassified")])])
+    assert d.current_turn_reply(bare_page, "8" * 64)["read_status"] == "unavailable"
     no_anchor = row("No confirmed native human boundary")
     unanchored, _ = page_with([no_anchor])
     tail_only = d.current_turn_reply(unanchored, "e" * 64)

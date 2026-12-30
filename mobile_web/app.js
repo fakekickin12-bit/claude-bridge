@@ -3,6 +3,18 @@
 (() => {
   const CLIENT_VERSION = '__BRIDGE_BUILD__';
   const storageKey = "claude-bridge.mobile.v1";
+  const draftsKey = "claude-bridge.mobile.drafts.v1";
+  const draftLimit = 10;
+  const themeKey = "claude-bridge.theme.v1";
+  const themePackKey = "claude-bridge.theme-pack.v1";
+  // Where each shared icon lives in the page, for theme packs that redraw icons.
+  const iconSymbols = {mic: "mic-icon", paperclip: "paperclip", refresh: "refresh-icon"};
+  const packVariables = new Set(["--canvas", "--rail", "--ink", "--heading", "--blue", "--blue-dark", "--line", "--muted", "--reply",
+    "--white", "--inset", "--on-accent", "--accent-text", "--danger", "--success"]);
+  let themePacks = [];
+  let themesLoaded = false;
+  const originalIcons = new Map();
+  const defaultAccent = "#286db7";
   const updateAttemptsKey = "claude-bridge.auto-update-targets.v1";
   const terminalStates = new Set(["translated", "pasted", "submitted", "failed", "unknown"]);
   const stateLabels = {
@@ -31,8 +43,10 @@
     refreshProjects: byId("projects-refresh-button"),
     sessionPicker: byId("session-picker"), session: byId("session-select"),
     enterSession: byId("enter-session-button"),
-    desktopOpen: byId("desktop-open-button"),
+    desktopOpen: byId("desktop-open-button"), windowsDesktop: byId("windows-desktop-button"),
+    themeMode: byId("theme-mode"), themeAccent: byId("theme-accent"), themeReset: byId("theme-reset"),
     source: byId("source"), english: byId("english"), draftState: byId("draft-state"), copyEnglish: byId("english-copy-button"),
+    draftSelect: byId("draft-select"), newDraft: byId("new-draft-button"), voice: byId("voice-button"),
     attach: byId("attach-button"), fileInput: byId("file-input"), attachments: byId("attachment-list"),
     attachmentHint: byId("attachment-hint"), autoEnter: byId("auto-enter"),
     translate: byId("translate-button"), send: byId("send-button"), translateSend: byId("translate-send-button"),
@@ -41,7 +55,7 @@
     notice: byId("notice"), workspace: document.querySelector(".workspace"),
     recovery: byId("request-recovery"), recoveryDescription: byId("recovery-description"),
     retryRequest: byId("retry-request-button"), abandonRequest: byId("abandon-request-button"),
-    replyHeading: byId("reply-heading"), replyToggle: byId("translate-reply-button"),
+    replyHeading: byId("reply-heading"), replyToggle: byId("translate-reply-button"), replySound: byId("reply-sound-button"),
     refresh: byId("refresh-button"), replyStatus: byId("reply-status"), replyText: byId("reply-text"),
     replyEmpty: byId("reply-empty"), replyUpdated: byId("reply-updated"), replyNew: byId("reply-new"),
     history: byId("history-list"), historyEmpty: byId("history-empty"),
@@ -56,6 +70,26 @@
   let selectedProfile = "";
   let boundSource = null;
   let draftRevision = 0;
+  let draftId = "";
+  let parkedDrafts = [];
+  let draftOrder = 0;
+  let draftListDirty = false;
+  let pendingRelease = [];
+  let releaseRequest = null;
+  let releaseRetryAt = 0;
+  let releaseUnsupported = false;
+  const trackedUploads = new Set();
+  const voiceRate = 16000;
+  const voiceMaxSeconds = 120;
+  let voiceCapture = null;
+  let voiceBusy = false;
+  // Reply notice: the last reply the user was told about, and whether one still waits to be seen.
+  const pageTitle = document.title || "Claude Bridge";
+  let replySound = true;
+  let replyAnnounced = null;
+  let replyUnseen = false;
+  let chimeContext = null;
+  let alertIcon;
   let attachmentItems = [];
   let uploadCount = 0;
   let pendingJob = null;
@@ -114,6 +148,165 @@
     }
   }
 
+  // Appearance is a choice of this browser: light (white) by default, dark, and an optional theme colour.
+  function readTheme() {
+    let saved = {};
+    try {
+      saved = JSON.parse(localStorage.getItem(themeKey) || "{}") || {};
+    } catch (_) {
+      saved = {};
+    }
+    return {mode: saved.mode === "dark" ? "dark" : "light",
+      accent: typeof saved.accent === "string" && /^#[0-9a-f]{6}$/i.test(saved.accent) ? saved.accent.toLowerCase() : defaultAccent,
+      pack: typeof saved.pack === "string" && /^[a-z0-9][a-z0-9-]{0,39}$/.test(saved.pack) ? saved.pack : "",
+      // This browser's own colour inside the glass of a glass-style theme; empty means the theme's.
+      glass: typeof saved.glass === "string" && /^#[0-9a-f]{6}$/i.test(saved.glass) ? saved.glass.toLowerCase() : ""};
+  }
+
+  function luminanceOf(colour) {
+    const [red, green, blue] = [1, 3, 5].map(index => parseInt(colour.slice(index, index + 2), 16) / 255)
+      .map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+  }
+
+  function hexColour(value) {
+    return typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value) ? value.toLowerCase() : "";
+  }
+
+  // A theme pack as the PC described it, reduced to values that are safe to put into the page's style.
+  function cleanPack(value) {
+    if (!value || typeof value !== "object" || typeof value.id !== "string" || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(value.id)) return null;
+    const variables = {};
+    for (const [name, colour] of Object.entries(value.variables && typeof value.variables === "object" ? value.variables : {})) {
+      if (packVariables.has(name) && typeof colour === "string" && /^#[0-9a-f]{6}$/i.test(colour)) variables[name] = colour;
+    }
+    const icons = {};
+    for (const [name, path] of Object.entries(value.icons && typeof value.icons === "object" ? value.icons : {})) {
+      if (/^[a-z-]{1,24}$/.test(name) && typeof path === "string" && /^[MmLlHhVvCcSsQqTtAaZz0-9eE .,+-]{1,6000}$/.test(path)) icons[name] = path;
+    }
+    const chime = (Array.isArray(value.chime) ? value.chime : []).filter(note => Array.isArray(note) && note.length === 2
+      && note.every(Number.isFinite) && note[0] >= 100 && note[0] <= 4000 && note[1] >= 0.03 && note[1] <= 0.6).slice(0, 12);
+    const strength = Number(value.glass?.opacity);
+    return {id: value.id, name: typeof value.name === "string" ? value.name.slice(0, 40) : value.id, mode: value.mode === "dark" ? "dark" : "light",
+      variables, icons, chime, background: value.background === true, style: value.style === "glass" ? "glass" : "flat",
+      glass: {tint: hexColour(value.glass?.tint) || "#ffffff", second: hexColour(value.glass?.second) || "#22a391",
+        glow: Array.isArray(value.glass?.glow) && value.glass.glow.length === 3 && value.glass.glow.every(hexColour)
+          ? value.glass.glow.map(hexColour) : ["#f7b9cc", "#b7a6f6", "#8fe1d8"],
+        opacity: Number.isFinite(strength) && strength >= 10 && strength <= 95 ? Math.round(strength) : 22},
+      revision: typeof value.revision === "string" && /^[0-9a-f]{1,32}$/.test(value.revision) ? value.revision : "0"};
+  }
+
+  function savedPack(id) {
+    if (!id) return null;
+    const listed = themePacks.find(pack => pack.id === id);
+    // Once the PC has answered, its list decides; before that, the copy remembered from the last visit.
+    if (listed || themesLoaded === "listed") return listed || null;
+    try {
+      const stored = cleanPack(JSON.parse(localStorage.getItem(themePackKey) || "null"));
+      return stored && stored.id === id ? stored : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function applyPackIcons(pack) {
+    if (typeof document.getElementById !== "function") return;
+    for (const [id, path] of originalIcons) path.node.setAttribute("d", path.d);
+    originalIcons.clear();
+    for (const [name, d] of Object.entries(pack?.icons || {})) {
+      const node = document.getElementById(iconSymbols[name] || `i-${name}`)?.querySelector?.("path");
+      if (!node?.getAttribute) continue;
+      originalIcons.set(name, {node, d: node.getAttribute("d")});
+      node.setAttribute("d", d);
+    }
+  }
+
+  let activePack = null;
+  let packProperties = [];
+
+  function applyTheme(theme, save = false) {
+    const root = document.documentElement;
+    const pack = savedPack(theme.pack);
+    if (!pack) theme = {...theme, pack: ""};
+    activePack = pack;
+    if (root?.style && root.dataset) {
+      for (const name of packProperties) root.style.removeProperty(name);
+      packProperties = [];
+      delete root.dataset.backdrop;
+      delete root.dataset.style;
+      root.style.removeProperty("--backdrop");
+      applyPackIcons(pack);
+    }
+    const glass = pack?.style === "glass";
+    if (pack && root?.style && root.dataset) {
+      // A theme pack from the PC: its colours, redrawn icons and background replace the basic look.
+      const tint = glass ? theme.glass || pack.glass.tint : "";
+      // A dark colour in the glass of a light theme (or the reverse) takes the other side's text and controls.
+      const dark = glass ? luminanceOf(tint) < 0.179 : pack.mode === "dark";
+      const flipped = dark !== (pack.mode === "dark");
+      if (dark) root.dataset.theme = "dark";
+      else delete root.dataset.theme;
+      root.dataset.accent = "custom";
+      const set = (name, value) => {
+        root.style.setProperty(name, value);
+        packProperties.push(name);
+      };
+      for (const [name, colour] of Object.entries(pack.variables)) {
+        if (!flipped || name === "--blue" || name === "--blue-dark" || name === "--on-accent") set(name, colour);
+      }
+      if (glass) {
+        root.dataset.style = "glass";
+        set("--glass", tint);
+        set("--glass-strength", `${pack.glass.opacity}%`);
+        set("--second", pack.glass.second);
+        // White on the second colour only where it can be read; otherwise dark.
+        set("--on-second", 1.05 / (luminanceOf(pack.glass.second) + 0.05) >= 3 ? "#ffffff" : "#10202f");
+        pack.glass.glow.forEach((colour, index) => set(`--glow-${index + 1}`, colour));
+        if (flipped) set("--glass-back", "color-mix(in srgb, var(--canvas) 60%, transparent)");
+      }
+      if (pack.background) {
+        root.dataset.backdrop = "1";
+        root.style.setProperty("--backdrop", `url("/api/themes/${pack.id}/background?v=${pack.revision}")`);
+      }
+      const bar = typeof document.querySelector === "function" ? document.querySelector('meta[name="theme-color"]') : null;
+      if (bar?.setAttribute) bar.setAttribute("content", pack.variables["--canvas"] || (pack.mode === "dark" ? "#0f1722" : "#edf3f8"));
+    } else if (root?.style && root.dataset) {
+      if (theme.mode === "dark") root.dataset.theme = "dark";
+      else delete root.dataset.theme;
+      if (theme.accent === defaultAccent) {
+        delete root.dataset.accent;
+        root.style.removeProperty("--blue");
+        root.style.removeProperty("--on-accent");
+      } else {
+        // Dark text on a light theme colour, white text on a dark one.
+        const [red, green, blue] = [1, 3, 5].map(index => parseInt(theme.accent.slice(index, index + 2), 16) / 255)
+          .map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+        const luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+        root.dataset.accent = "custom";
+        root.style.setProperty("--blue", theme.accent);
+        root.style.setProperty("--on-accent", 1.05 / (luminance + 0.05) >= 3 ? "#ffffff" : "#10202f");
+      }
+      const bar = typeof document.querySelector === "function" ? document.querySelector('meta[name="theme-color"]') : null;
+      if (bar?.setAttribute) bar.setAttribute("content", theme.mode === "dark" ? "#0f1722" : "#edf3f8");
+    }
+    if (ui.themeMode) ui.themeMode.value = pack ? `pack:${pack.id}` : theme.mode;
+    if (ui.themeAccent) {
+      // In a glass-style theme the colour box chooses the colour inside the glass.
+      ui.themeAccent.value = glass ? theme.glass || pack.glass.tint : theme.accent;
+      ui.themeAccent.disabled = Boolean(pack) && !glass;
+      ui.themeAccent.title = glass ? "玻璃颜色：玻璃里面的颜色，深色会让文字自动变浅" : "自定义主题色：按钮、选中项和图标的颜色";
+      ui.themeAccent.setAttribute?.("aria-label", glass ? "玻璃颜色" : "主题色");
+    }
+    if (save) {
+      try {
+        localStorage.setItem(themeKey, JSON.stringify(theme));
+        if (pack) localStorage.setItem(themePackKey, JSON.stringify(pack));
+      } catch (_) {
+        // The look still applies to this visit.
+      }
+    }
+  }
+
   function readPairingCodeFromUrl() {
     const fragment = new URLSearchParams(window.location.hash.slice(1));
     if (!fragment.has("pair")) return;
@@ -145,9 +338,325 @@
     if (lastUncertain && !receiptJobs.has(lastUncertain.id)) receiptJobs.set(lastUncertain.id, lastUncertain);
     ui.autoEnter.checked = stored.autoEnter !== false;
     replyTranslated = stored.replyTranslated === true;
+    replySound = stored.replySound !== false;
+    restoreDraftList(stored);
     renderAttachments();
     renderDraftState();
     if (lastUncertain) renderJob({id: lastUncertain.id, action: lastUncertain.action, state: "unknown", error: "请先查看 Ubuntu，再确认是否需要继续发送。"});
+  }
+
+  function validDraftId(value) {
+    return typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
+  }
+
+  // The draft being edited lives in the main record, exactly as before. Other
+  // recent drafts are parked in their own record; together they never exceed
+  // the limit, also right after loading data written by an older page.
+  function restoreDraftList(stored) {
+    draftId = validDraftId(stored.draftId) ? stored.draftId : makeId();
+    let saved = {};
+    try {
+      saved = JSON.parse(localStorage.getItem(draftsKey) || "{}") || {};
+    } catch (_) {
+      saved = {};
+    }
+    const seen = new Set([draftId]);
+    parkedDrafts = (Array.isArray(saved.drafts) ? saved.drafts : []).filter(draft =>
+      draft && typeof draft === "object" && validDraftId(draft.id) && Number.isSafeInteger(draft.order) &&
+      typeof draft.source === "string" && typeof draft.english === "string" && Array.isArray(draft.attachments)
+    ).map(draft => ({...draft, attachments: draft.attachments.filter(item =>
+      item && typeof item.id === "string" && typeof item.name === "string")}))
+      .sort((left, right) => right.order - left.order)
+      .filter(draft => !seen.has(draft.id) && seen.add(draft.id));
+    draftOrder = parkedDrafts.reduce((highest, draft) => Math.max(highest, draft.order), 0);
+    pendingRelease = (Array.isArray(saved.release) ? saved.release : []).filter(validDraftId);
+    for (const draft of parkedDrafts) for (const item of draft.attachments) trackedUploads.add(item.id);
+    if (enforceDraftLimit() || collectUnusedUploads()) {
+      draftListDirty = true;
+      saveDraft();
+    }
+    renderDraftList();
+  }
+
+  function currentDraftEmpty() {
+    return !ui.source.value.trim() && !ui.english.value.trim() && !attachmentItems.length;
+  }
+
+  function enforceDraftLimit() {
+    // Once it has content, the draft being edited is the most recent one.
+    const evicted = parkedDrafts.splice(Math.max(0, draftLimit - (currentDraftEmpty() ? 0 : 1)));
+    for (const draft of evicted) forgetRecovery(draft);
+    return evicted.length > 0;
+  }
+
+  function forgetRecovery(draft) {
+    // A discarded draft keeps only the request number needed to read its receipt.
+    const ids = JSON.stringify(draft.attachments.map(item => item.id));
+    for (const job of [...receiptJobs.values(), lastUncertain]) {
+      const snapshot = job?.snapshot;
+      if (snapshot && snapshot.source === draft.source && snapshot.english === draft.english &&
+          JSON.stringify(snapshot.attachment_ids || []) === ids) {
+        delete job.snapshot;
+        delete job.payload;
+      }
+    }
+  }
+
+  function collectUnusedUploads() {
+    // Attachment copies on Windows that no retained draft or pending request uses.
+    const used = new Set(attachmentItems.map(item => item.id));
+    for (const id of used) trackedUploads.add(id);
+    for (const draft of parkedDrafts) for (const item of draft.attachments) used.add(item.id);
+    for (const id of pendingJob?.payload?.attachment_ids || []) used.add(id);
+    let added = false;
+    for (const id of trackedUploads) {
+      if (used.has(id)) continue;
+      trackedUploads.delete(id);
+      if (validDraftId(id) && !pendingRelease.includes(id)) {
+        pendingRelease.push(id);
+        added = true;
+      }
+    }
+    if (added) {
+      pendingRelease = pendingRelease.slice(-500);
+      releaseRetryAt = 0;
+    }
+    return added;
+  }
+
+  function saveDraftList() {
+    localStorage.setItem(draftsKey, JSON.stringify({drafts: parkedDrafts, release: pendingRelease}));
+    draftListDirty = false;
+  }
+
+  async function flushReleases() {
+    if (!pendingRelease.length || releaseRequest || releaseUnsupported || !authenticated || !connected ||
+        Date.now() < releaseRetryAt) return;
+    const ids = pendingRelease.slice(0, 200);
+    releaseRequest = (async () => {
+      try {
+        const result = await api("/api/uploads/release", {method: "POST", body: {ids}});
+        const released = new Set(Array.isArray(result.released) ? result.released : []);
+        pendingRelease = pendingRelease.filter(id => !released.has(id));
+        try {
+          saveDraftList();
+        } catch (_) {
+          draftListDirty = true;
+        }
+      } catch (error) {
+        // Best effort. A backend without this route keeps the files until it is updated.
+        if (error.status === 404 || error.status === 405) releaseUnsupported = true;
+      } finally {
+        releaseRequest = null;
+        if (pendingRelease.length) releaseRetryAt = Date.now() + 30000;
+      }
+    })();
+    return releaseRequest;
+  }
+
+  function parkCurrentDraft() {
+    if (currentDraftEmpty()) return;
+    draftOrder += 1;
+    parkedDrafts.unshift({id: draftId, order: draftOrder, savedAt: Date.now(), source: ui.source.value,
+      english: ui.english.value, boundSource, attachments: attachmentItems.map(item => ({...item}))});
+    draftListDirty = true;
+  }
+
+  function showDraft(draft) {
+    draftId = draft?.id || makeId();
+    ui.source.value = draft?.source || "";
+    ui.english.value = draft?.english || "";
+    boundSource = typeof draft?.boundSource === "string" ? draft.boundSource : null;
+    attachmentItems = draft ? draft.attachments.map(item => ({...item})) : [];
+    draftRevision += 1;
+    if (!pendingJob && !posting && composeResultShown) {
+      ui.jobStatus.hidden = true;
+      composeResultShown = false;
+    }
+    renderAttachments();
+    saveDraft();
+    renderDraftList();
+    renderControls();
+  }
+
+  function draftSwitchBlocked() {
+    return Boolean(pendingJob || posting || uploadCount || voiceActive());
+  }
+
+  // Voice input: the browser records, the user's own Windows PC recognizes the
+  // speech offline, and the text is appended to the Chinese instruction.
+  function voiceActive() {
+    return Boolean(voiceCapture || voiceBusy);
+  }
+
+  function releaseVoiceCapture(capture) {
+    try {
+      capture.processor.onaudioprocess = null;
+      capture.input.disconnect();
+      capture.processor.disconnect();
+    } catch (_) {
+      // Already disconnected.
+    }
+    for (const track of capture.stream.getTracks()) track.stop();
+    capture.context.close?.();
+  }
+
+  function voiceWav(capture) {
+    let samples = new Float32Array(capture.length);
+    let offset = 0;
+    for (const chunk of capture.chunks) {
+      samples.set(chunk, offset);
+      offset += chunk.length;
+    }
+    if (capture.rate !== voiceRate) {
+      // Browsers that ignore the requested rate: resample by linear interpolation.
+      const ratio = capture.rate / voiceRate;
+      const resampled = new Float32Array(Math.floor(samples.length / ratio));
+      for (let index = 0; index < resampled.length; index += 1) {
+        const position = index * ratio;
+        const left = Math.floor(position);
+        const right = Math.min(left + 1, samples.length - 1);
+        resampled[index] = samples[left] + (samples[right] - samples[left]) * (position - left);
+      }
+      samples = resampled;
+    }
+    if (samples.length > voiceRate * voiceMaxSeconds) samples = samples.subarray(0, voiceRate * voiceMaxSeconds);
+    const view = new DataView(new ArrayBuffer(44 + samples.length * 2));
+    const text = (position, value) => { for (let index = 0; index < value.length; index += 1) view.setUint8(position + index, value.charCodeAt(index)); };
+    text(0, "RIFF");
+    view.setUint32(4, 36 + samples.length * 2, true);
+    text(8, "WAVEfmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, voiceRate, true);
+    view.setUint32(28, voiceRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    text(36, "data");
+    view.setUint32(40, samples.length * 2, true);
+    for (let index = 0; index < samples.length; index += 1) {
+      const value = Math.max(-1, Math.min(1, samples[index]));
+      view.setInt16(44 + index * 2, Math.round(value * 32767), true);
+    }
+    return new Blob([view.buffer], {type: "audio/wav"});
+  }
+
+  async function startVoice() {
+    if (serverState?.capabilities?.voice_input !== true) {
+      showNotice("Windows 尚未配置本机语音识别。请在桌面「设置 → 语音输入」选择识别程序和模型，再重启手机后台。", true);
+      return;
+    }
+    const Context = globalThis.AudioContext || globalThis.webkitAudioContext;
+    if (typeof globalThis.navigator?.mediaDevices?.getUserMedia !== "function" || !Context) {
+      showNotice("此浏览器不支持网页录音，可改用输入法自带的语音输入。", true);
+      return;
+    }
+    voiceBusy = true;
+    renderControls();
+    let stream = null;
+    try {
+      stream = await globalThis.navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true}});
+      let context;
+      try {
+        context = new Context({sampleRate: voiceRate});
+      } catch (_) {
+        context = new Context();
+      }
+      await context.resume?.();
+      const input = context.createMediaStreamSource(stream);
+      const processor = context.createScriptProcessor(4096, 1, 1);
+      const capture = {stream, context, input, processor, chunks: [], length: 0, rate: context.sampleRate, draftId};
+      processor.onaudioprocess = event => {
+        const data = event.inputBuffer.getChannelData(0);
+        capture.chunks.push(new Float32Array(data));
+        capture.length += data.length;
+        if (voiceCapture === capture && capture.length >= capture.rate * voiceMaxSeconds) stopVoice();
+      };
+      input.connect(processor);
+      processor.connect(context.destination);
+      voiceCapture = capture;
+      showNotice(`正在录音，再点一次麦克风结束（最长 ${voiceMaxSeconds / 60} 分钟）。`);
+    } catch (error) {
+      for (const track of stream?.getTracks() || []) track.stop();
+      showNotice(error?.name === "NotAllowedError" || error?.name === "SecurityError" ?
+        "浏览器未允许使用麦克风，请在网站权限中开启后重试。" : "无法开始录音，请检查麦克风。", true);
+    } finally {
+      voiceBusy = false;
+      renderControls();
+    }
+  }
+
+  async function stopVoice() {
+    const capture = voiceCapture;
+    if (!capture || voiceBusy) return;
+    voiceCapture = null;
+    voiceBusy = true;
+    releaseVoiceCapture(capture);
+    renderControls();
+    showNotice("正在 Windows 本机识别语音…");
+    try {
+      if (capture.length < capture.rate * 0.3) throw new ApiError("录音太短，请多说一点再结束。");
+      const result = await api("/api/voice", {method: "POST", body: voiceWav(capture), timeout: 180000});
+      const spoken = typeof result.text === "string" ? result.text.trim() : "";
+      if (!spoken) throw new ApiError("没有识别到语音内容，请靠近麦克风再试一次。");
+      if (capture.draftId !== draftId) {
+        // The message this was spoken for has been sent meanwhile; keep the words, do not mix drafts silently.
+        showNotice(`草稿已变化，语音文字未自动加入：${spoken}`, true);
+        return;
+      }
+      const existing = ui.source.value;
+      const glue = existing && !/\s$/.test(existing) && /[A-Za-z0-9]$/.test(existing) && /^[\x00-\x7f]/.test(spoken) ? " " : "";
+      ui.source.value = existing + glue + spoken;
+      draftChanged();
+      showNotice("语音文字已加入中文指令，请检查后翻译。");
+    } catch (error) {
+      if (error.status !== 401) showNotice(error.message || "语音识别未完成，请重试。", true);
+    } finally {
+      voiceBusy = false;
+      renderControls();
+    }
+  }
+
+  function toggleVoice() {
+    if (voiceCapture) stopVoice();
+    else if (!voiceBusy) startVoice();
+  }
+
+  function newDraft() {
+    if (draftSwitchBlocked()) return;
+    if (currentDraftEmpty()) {
+      showNotice("当前已是空白草稿。");
+      return;
+    }
+    parkCurrentDraft();
+    showDraft(null);
+    showNotice("已开始新草稿，之前的草稿可在“最近草稿”中恢复。");
+  }
+
+  function openDraft(id) {
+    const index = draftSwitchBlocked() ? -1 : parkedDrafts.findIndex(draft => draft.id === id);
+    if (index < 0) {
+      renderDraftList();
+      return;
+    }
+    const [draft] = parkedDrafts.splice(index, 1);
+    parkCurrentDraft();
+    draftListDirty = true;
+    showDraft(draft);
+    showNotice("已恢复草稿，可继续编辑。");
+  }
+
+  function renderDraftList() {
+    if (!ui.draftSelect) return;
+    ui.draftSelect.replaceChildren(
+      makeChoice("", parkedDrafts.length ? `当前草稿（另有 ${parkedDrafts.length} 份可恢复）` : "当前草稿"),
+      ...parkedDrafts.map(draft => {
+        const text = (draft.source || draft.english).trim().replace(/\s+/g, " ").slice(0, 24) || "（仅附件）";
+        const files = draft.attachments.length ? ` [附件 ${draft.attachments.length}]` : "";
+        return makeChoice(draft.id, `${formatTime(draft.savedAt)} · ${text}${files}`);
+      }));
+    ui.draftSelect.value = "";
   }
 
   function validPending(job) {
@@ -175,11 +684,18 @@
 
   function saveDraft() {
     try {
+      const listChanged = enforceDraftLimit() | collectUnusedUploads() | draftListDirty;
       localStorage.setItem(storageKey, JSON.stringify({
-        source: ui.source.value, english: ui.english.value, boundSource, revision: draftRevision,
+        source: ui.source.value, english: ui.english.value, boundSource, revision: draftRevision, draftId,
         profile: selectedProfile, attachments: attachmentItems, autoEnter: ui.autoEnter.checked,
-        replyTranslated, pendingJob, pendingReplyJob, lastUncertain, receiptJobs: [...receiptJobs.values()], replyNavigation
+        replyTranslated, replySound, pendingJob, pendingReplyJob, lastUncertain, receiptJobs: [...receiptJobs.values()], replyNavigation
       }));
+      if (listChanged) {
+        draftListDirty = true;
+        saveDraftList();
+        renderDraftList();
+      }
+      flushReleases();
       ui.saved.textContent = "草稿已保存在此浏览器";
       return true;
     } catch (_) {
@@ -236,7 +752,9 @@
     const method = options.method || "GET";
     if (method !== "GET" && csrf) headers.set("X-CSRF-Token", csrf);
     let body = options.body;
-    if (body !== undefined && !(body instanceof FormData)) {
+    if (typeof Blob !== "undefined" && body instanceof Blob) {
+      headers.set("Content-Type", body.type || "application/octet-stream");
+    } else if (body !== undefined && !(body instanceof FormData)) {
       headers.set("Content-Type", "application/json");
       body = JSON.stringify(body);
     }
@@ -453,11 +971,13 @@
         renderControls();
         if (state.active_job && !terminalStates.has(state.active_job.state)) renderJob(state.active_job);
         startPolling();
+        if (state.capabilities?.theme_packs === true) loadThemes();
         if (firstLogin) {
           loadHistory();
           refreshJobs();
         }
         ensureReplyTranslation();
+        flushReleases();
         updatePage();
       } catch (error) {
         if (error.status === 401) return;
@@ -735,8 +1255,18 @@
     ui.profile.disabled = Boolean(pendingJob || posting);
     ui.autoEnter.disabled = Boolean(pendingJob || posting);
     ui.replyToggle.setAttribute("aria-pressed", String(replyTranslated));
+    ui.replySound?.setAttribute("aria-pressed", String(replySound));
     ui.checkedUbuntu.hidden = !lastUncertain;
     for (const button of ui.attachments.querySelectorAll("button")) button.disabled = Boolean(pendingJob || posting);
+    if (ui.draftSelect) ui.draftSelect.disabled = localBusy || voiceActive() || !parkedDrafts.length;
+    if (ui.newDraft) ui.newDraft.disabled = localBusy || voiceActive();
+    if (ui.windowsDesktop) ui.windowsDesktop.hidden = serverState?.capabilities?.windows_desktop !== true;
+    if (ui.voice) {
+      // Shown only when this backend knows the feature; explained on tap when it is not set up yet.
+      ui.voice.hidden = serverState?.capabilities?.voice_input === undefined;
+      ui.voice.disabled = !authenticated || !connected || !online || voiceBusy || (Boolean(pendingJob || posting) && !voiceCapture);
+      ui.voice.setAttribute("aria-pressed", String(Boolean(voiceCapture)));
+    }
     renderRecovery();
     renderAvailableUpdate();
     renderProjectControls();
@@ -987,9 +1517,17 @@
         boundSource = null;
         attachmentItems = [];
         draftRevision += 1;
+        // A submitted message is a send record now; the next text is a new draft.
+        draftId = makeId();
         renderAttachments();
       }
       if (!unchanged) {
+        // A set-aside copy of the submitted message must not invite a second send.
+        const sent = tracked?.snapshot;
+        const before = parkedDrafts.length;
+        if (sent) parkedDrafts = parkedDrafts.filter(draft => !(draft.source === sent.source && draft.english === sent.english &&
+          JSON.stringify(draft.attachments.map(item => item.id)) === JSON.stringify(sent.attachment_ids || [])));
+        if (parkedDrafts.length !== before) draftListDirty = true;
         const newerPending = pendingJob && pendingJob.id !== job.id;
         if (!newerPending) ui.jobTitle.textContent = `上一条${actionLabels[job.action] || "发送"} · 已提交`;
         showNotice(newerPending ? "上一条请求已确认提交。当前请求仍在处理中，草稿已保留。" :
@@ -1073,8 +1611,121 @@
     return failed;
   }
 
+  function chimeNotes() {
+    // The theme pack's notes when it has some, otherwise two short rising notes.
+    if (!activePack?.chime?.length) return [[659.25, 0, 0.11], [987.77, 0.11, 0.2]];
+    let offset = 0;
+    return activePack.chime.map(([frequency, length]) => {
+      const note = [frequency, offset, length];
+      offset += length;
+      return note;
+    });
+  }
+
+  // The theme packs on the PC, offered in the appearance list after the first sign-in of this visit.
+  async function loadThemes() {
+    if (themesLoaded) return;
+    themesLoaded = true;
+    try {
+      const listed = await api("/api/themes");
+      themePacks = (Array.isArray(listed?.themes) ? listed.themes : []).map(cleanPack).filter(Boolean).slice(0, 60);
+      themesLoaded = "listed";
+    } catch (_) {
+      themesLoaded = false;   // Offline or an older PC program: the basic looks still work; try again next time.
+      return;
+    }
+    if (ui.themeMode?.append && typeof document.createElement === "function") {
+      for (const pack of themePacks) {
+        const option = document.createElement("option");
+        option.value = `pack:${pack.id}`;
+        option.textContent = `主题：${pack.name}`;
+        ui.themeMode.append(option);
+      }
+    }
+    const theme = readTheme();
+    // Pick up a pack that was updated on the PC, or leave one that is no longer there.
+    if (theme.pack) applyTheme(theme, true);
+  }
+
+  function playChime() {
+    // Browsers only allow sound after the user has touched the page.
+    try {
+      const Context = globalThis.AudioContext || globalThis.webkitAudioContext;
+      if (!Context) return;
+      chimeContext = chimeContext || new Context();
+      chimeContext.resume?.();
+      const start = chimeContext.currentTime + 0.02;
+      for (const [frequency, offset, length] of chimeNotes()) {
+        const oscillator = chimeContext.createOscillator();
+        const gain = chimeContext.createGain();
+        oscillator.frequency.value = frequency;
+        gain.gain.setValueAtTime(0.0001, start + offset);
+        gain.gain.exponentialRampToValueAtTime(0.2, start + offset + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + offset + length);
+        oscillator.connect(gain);
+        gain.connect(chimeContext.destination);
+        oscillator.start(start + offset);
+        oscillator.stop(start + offset + length + 0.02);
+      }
+    } catch (_) {
+      // Sound is optional; the title and icon still show the new reply.
+    }
+  }
+
+  function replyInView() {
+    // On a phone the reply is one of three tabs; on a wide screen it is always on the page.
+    const narrow = typeof window.matchMedia === "function" && window.matchMedia("(max-width: 700px)").matches;
+    return !document.hidden && (!narrow || activeTab === "reply");
+  }
+
+  async function showReplyAlert(alert) {
+    document.title = alert ? `● 新回复 · ${pageTitle}` : pageTitle;
+    const link = typeof document.querySelector === "function" ? document.querySelector('link[rel="icon"]') : null;
+    if (!link) return;
+    if (!alert) {
+      link.href = "/icon.svg";
+      return;
+    }
+    if (alertIcon === undefined) {
+      try {
+        // The same drawing as the normal icon, with the amber tile of the desktop alert icon.
+        const drawing = await (await fetch("/icon.svg", {credentials: "same-origin"})).text();
+        alertIcon = "data:image/svg+xml," + encodeURIComponent(drawing.replace("#3585dc", "#ffd24a").replace("#1a4c88", "#f0a012")
+          .replaceAll("#ffffff", "#17355a").replaceAll("#cfe3fa", "#6b4a05"));
+      } catch (_) {
+        alertIcon = "";
+      }
+    }
+    if (alertIcon && replyUnseen) link.href = alertIcon;
+  }
+
+  function clearReplyAlert() {
+    if (!replyUnseen || !replyInView()) return;
+    replyUnseen = false;
+    showReplyAlert(false);
+  }
+
+  function noteReplyArrival(reply) {
+    // Announce a finished reply or a waiting question once. The first read of a
+    // conversation shows what was already there, and a growing reply stays quiet.
+    if (!reply || reply.loading || reply.error || !reply.context) return;
+    const settled = !reply.generating && Boolean(reply.text || reply.awaiting_input === true);
+    const signature = `${reply.context}|` + (settled ? `${reply.turn_id || ""}|${reply.source_hash || ""}|${reply.awaiting_input === true}` : "");
+    const previous = replyAnnounced;
+    const sameConversation = previous !== null && previous.startsWith(`${reply.context}|`);
+    if (settled || !sameConversation) replyAnnounced = signature;
+    if (!sameConversation || !settled || signature === previous) return;
+    if (replySound) playChime();
+    if (!replyInView()) {
+      replyUnseen = true;
+      showReplyAlert(true);
+    }
+  }
+
   function renderReply() {
     const matched = currentReply();
+    noteReplyArrival(matched);
+    clearReplyAlert();
     const reply = matched || {};
     const reading = serverState?.reply || {};
     const readingContextMatches = (!replyNavigation?.context || reading.context === replyNavigation.context) &&
@@ -1110,6 +1761,10 @@
       status = "Claude 正在回复…";
     } else if (!readError && reply.read_status === "empty") {
       status = reply.read_reason || "当前会话还没有 Claude 回复。";
+    }
+    if (!readError && reply.preserved === true && reply.read_reason) {
+      // The reply is the one verified earlier for this turn; say why it is not growing.
+      status = status ? `${reply.read_reason} · ${status}` : reply.read_reason;
     }
     if (!readError && !reply.loading && reply.awaiting_input === true) {
       const waiting = "Claude 正在等待你选择，请到 Ubuntu 查看并操作。";
@@ -1385,6 +2040,9 @@
         "这是会话切换记录。当前草稿已保留，请从项目列表选择要打开的会话。");
       return;
     }
+    // The unsent draft stays in the recent list instead of being overwritten.
+    parkCurrentDraft();
+    draftId = makeId();
     ui.source.value = job.source || "";
     ui.english.value = job.english || (job.action === "translate" ? job.result?.text : "") || "";
     boundSource = ui.english.value ? ui.source.value : null;
@@ -1410,6 +2068,7 @@
     ui.workspace.dataset.activeTab = tab;
     for (const button of document.querySelectorAll("[data-tab]")) button.setAttribute("aria-selected", String(button.dataset.tab === tab));
     if (tab === "reply") ui.replyNew.hidden = true;
+    clearReplyAlert();
     if (tab === "history") loadHistory();
   }
 
@@ -1423,6 +2082,18 @@
   ui.source.addEventListener("input", () => draftChanged());
   ui.english.addEventListener("input", () => draftChanged(true));
   ui.autoEnter.addEventListener("change", saveDraft);
+  ui.draftSelect?.addEventListener("change", () => openDraft(ui.draftSelect.value));
+  ui.newDraft?.addEventListener("click", newDraft);
+  ui.themeMode?.addEventListener("change", () => {
+    const value = String(ui.themeMode.value);
+    applyTheme(value.startsWith("pack:") ? {...readTheme(), pack: value.slice(5)}
+      : {...readTheme(), pack: "", mode: value === "dark" ? "dark" : "light"}, true);
+  });
+  const colourChosen = () => applyTheme({...readTheme(), [activePack?.style === "glass" ? "glass" : "accent"]: ui.themeAccent.value}, true);
+  ui.themeAccent?.addEventListener("input", colourChosen);
+  ui.themeAccent?.addEventListener("change", colourChosen);
+  ui.themeReset?.addEventListener("click", () => applyTheme({mode: "light", accent: defaultAccent, pack: "", glass: ""}, true));
+  ui.voice?.addEventListener("click", toggleVoice);
   ui.profile.addEventListener("change", () => {
     selectedProfile = ui.profile.value;
     saveDraft();
@@ -1439,6 +2110,7 @@
   ui.matchCurrent?.addEventListener("click", () => createJob("match_current"));
   ui.projectsButton?.addEventListener("click", showProjects);
   ui.desktopOpen?.addEventListener("click", () => window.open("/desktop", "_blank", "noopener"));
+  ui.windowsDesktop?.addEventListener("click", () => window.open("/desktop?target=windows", "_blank", "noopener"));
   ui.refreshProjects?.addEventListener("click", () => {
     if (!navigationBusy()) loadProjects(true);
   });
@@ -1449,6 +2121,13 @@
   });
   ui.enterSession?.addEventListener("click", () => switchProject(chosenProjectId, chosenSessionId));
   ui.replyToggle.addEventListener("click", toggleReplyTranslation);
+  ui.replySound?.addEventListener("click", () => {
+    replySound = !replySound;
+    saveDraft();
+    renderControls();
+    // Inside this tap the browser lets the page start audio, so later replies can chime.
+    if (replySound) playChime();
+  });
   ui.retryRequest.addEventListener("click", retryOriginalRequest);
   ui.abandonRequest.addEventListener("click", abandonMissingRequest);
   ui.checkedUbuntu.addEventListener("click", () => {
@@ -1503,6 +2182,7 @@
     });
   }
   document.addEventListener("visibilitychange", async () => {
+    clearReplyAlert();
     if (!document.hidden && authenticated) {
       await loadState();
       refreshJobs();
@@ -1510,6 +2190,8 @@
     }
   });
   document.addEventListener("visibilitychange", () => {
+    // A hidden page cannot keep the microphone reliably; finish with what was said.
+    if (document.hidden && voiceCapture) stopVoice();
     if (document.hidden) stopProjectPolling();
     else if (authenticated && projectsLoading && ui.projectsPanel && !ui.projectsPanel.hidden) loadProjects();
   });
@@ -1527,6 +2209,7 @@
     }
   });
 
+  applyTheme(readTheme());
   readPairingCodeFromUrl();
   restoreDraft();
   renderControls();

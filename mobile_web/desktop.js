@@ -4,7 +4,13 @@
   const ui = Object.fromEntries(["connection", "notice", "login-required", "viewport", "stage", "screen", "empty-frame", "pointer-mark",
     "desktop-tools", "settings-toggle", "pointer-mode", "zoom", "refresh", "fullscreen", "input-panel", "text-form", "remote-text", "send-text", "extra-key", "send-key", "query-input"].map(id => [id, $(id)]));
   const keyButtons = [...document.querySelectorAll("[data-key]")];
-  const storageKey = "claude-bridge.desktop.v1";
+  // The same cockpit page serves both hosts: /desktop is Ubuntu, /desktop?target=windows is the Windows host.
+  let target = "ubuntu";
+  try { if (new URLSearchParams(window.location.search).get("target") === "windows") target = "windows"; } catch (_) {}
+  const hostName = target === "windows" ? "Windows" : "Ubuntu";
+  // Ubuntu requests keep their original shape, so an older backend still accepts them.
+  const targeted = body => target === "windows" ? {...body, target} : body;
+  const storageKey = target === "windows" ? "claude-bridge.desktop.windows.v1" : "claude-bridge.desktop.v1";
   const validId = value => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
   const validFingerprint = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
   const makeId = () => crypto.randomUUID().replaceAll("-", "");
@@ -20,6 +26,9 @@
   let frame = null, frameLoaded = false, frameBusy = false, inputBusy = false;
   let manualFrame = false;
   let frameEpoch = 0, frameTimer = 0, imageGeneration = 0;
+  // Read again quickly while the picture is changing and ease off while it is still.
+  let stillReads = 0;
+  const frameDelay = () => stillReads === 0 ? 120 : stillReads === 1 ? 250 : stillReads === 2 ? 500 : 1000;
   let displayedImageHash = "", displayedWidth = 0, displayedHeight = 0;
   let scale = 0, tap = null, tapTimer = 0;
   let viewportBaseline = window.innerHeight || 0;
@@ -226,7 +235,7 @@
     frameBusy = true;
     controls();
     try {
-      const value = await api("/api/desktop/frame", {viewer_id: viewerId, image_hash: displayedImageHash});
+      const value = await api("/api/desktop/frame", targeted({viewer_id: viewerId, image_hash: displayedImageHash}));
       if (!visible() || epoch !== frameEpoch) return;
       if (!validFrame(value)) throw new ApiError("画面已过期或格式无效，请刷新。");
       const generation = ++imageGeneration;
@@ -235,7 +244,8 @@
       if (sameImage) {
         frame = value;
         frameLoaded = true;
-        if (!pending) notice("正在显示 Ubuntu 当前桌面。选择触控模式后操作。");
+        stillReads += 1;
+        if (!pending) notice(`正在显示 ${hostName} 当前桌面。选择触控模式后操作。`);
         controls();
         return;
       }
@@ -255,10 +265,11 @@
           ui.screen.hidden = false;
           ui["empty-frame"].hidden = true;
           layoutImage();
-          if (!pending) notice("正在显示 Ubuntu 当前桌面。选择触控模式后操作。");
+          stillReads = 0;
+          if (!pending) notice(`正在显示 ${hostName} 当前桌面。选择触控模式后操作。`);
         }
         controls();
-        scheduleFrame(1000);
+        scheduleFrame(frameLoaded ? frameDelay() : 1000);
       };
       ui.screen.onerror = () => {
         if (generation !== imageGeneration || epoch !== frameEpoch || stopped) return;
@@ -288,7 +299,7 @@
       frameBusy = false;
       manualFrame = false;
       controls();
-      scheduleFrame(epoch === frameEpoch ? frameLoaded ? 1000 : 2500 : 0);
+      scheduleFrame(epoch === frameEpoch ? frameLoaded ? frameDelay() : 2500 : 0);
     }
   }
 
@@ -364,10 +375,10 @@
     frameEpoch++;
     save();
     controls();
-    notice("正在操作 Ubuntu…");
+    notice(`正在操作 ${hostName}…`);
     try {
-      const value = await api("/api/desktop/input", {viewer_id: viewerId, request_id: original.request_id,
-        session_id: original.session_id, frame_id: original.frame_id, event: original.event});
+      const value = await api("/api/desktop/input", targeted({viewer_id: viewerId, request_id: original.request_id,
+        session_id: original.session_id, frame_id: original.frame_id, event: original.event}));
       acceptInputResult(value, original);
     } catch (error) {
       if (pending === original) {
@@ -384,6 +395,7 @@
       inputBusy = false;
       frameLoaded = false;
       frameEpoch++;
+      stillReads = 0;
       controls();
       scheduleFrame(0);
     }
@@ -396,8 +408,8 @@
     controls();
     notice("正在查询原操作结果…");
     try {
-      acceptInputResult(await api("/api/desktop/status", {viewer_id: original.viewer_id, request_id: original.request_id,
-        fingerprint: original.fingerprint || ""}), original);
+      acceptInputResult(await api("/api/desktop/status", targeted({viewer_id: original.viewer_id, request_id: original.request_id,
+        fingerprint: original.fingerprint || ""})), original);
     } catch (error) {
       notice(`${error.message} 继续保留原操作，未重复执行。`, true);
     } finally {
@@ -563,8 +575,8 @@
     const mode = ui["pointer-mode"].value;
     ui.viewport.classList.toggle("browsing", mode === "browse");
     $("mode-hint").textContent = {click: "轻点单击，连续轻点双击。多指手势只缩放画面。", right: "轻点画面发送右键。多指手势只缩放画面。",
-      drag: "按住后滑动再松手，在 Ubuntu 中拖动物体。多指手势只缩放画面。", scroll: "单指上下 / 左右滑动，滚动 Ubuntu 内容。多指手势只缩放画面。",
-      browse: "此模式只浏览和缩放画面，不会向 Ubuntu 发送点击。"}[mode];
+      drag: `按住后滑动再松手，在 ${hostName} 中拖动物体。多指手势只缩放画面。`, scroll: `单指上下 / 左右滑动，滚动 ${hostName} 内容。多指手势只缩放画面。`,
+      browse: `此模式只浏览和缩放画面，不会向 ${hostName} 发送点击。`}[mode];
   });
   ui["settings-toggle"].addEventListener("click", () => {
     ui["desktop-tools"].hidden = !ui["desktop-tools"].hidden;
@@ -587,7 +599,7 @@
     clearTouches(); clearTimeout(frameTimer); save();
     if (authenticated && !event.persisted) {
       fetch("/api/desktop/close", {method: "POST", credentials: "same-origin", keepalive: true,
-        headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf}, body: JSON.stringify({viewer_id: viewerId})}).catch(() => {});
+        headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf}, body: JSON.stringify(targeted({viewer_id: viewerId}))}).catch(() => {});
     }
   });
   window.addEventListener("pageshow", event => {
@@ -598,7 +610,24 @@
   window.visualViewport?.addEventListener("scroll", syncViewport);
   setInterval(controls, 1000);
 
+  function nameHost() {
+    // The page text is written for Ubuntu; show the Windows host by name instead.
+    if (target !== "windows" || typeof document.createTreeWalker !== "function") return;
+    document.title = document.title.replace(/Ubuntu/g, hostName);
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.nodeValue.includes("Ubuntu")) node.nodeValue = node.nodeValue.replace(/Ubuntu/g, hostName);
+    }
+    for (const element of document.querySelectorAll("[aria-label],[placeholder],[alt],[title]")) {
+      for (const name of ["aria-label", "placeholder", "alt", "title"]) {
+        const value = element.getAttribute(name);
+        if (value && value.includes("Ubuntu")) element.setAttribute(name, value.replace(/Ubuntu/g, hostName));
+      }
+    }
+  }
+
   async function initialise() {
+    nameHost();
     save(); controls(); syncViewport();
     try {
       const state = await api("/api/state");
@@ -615,7 +644,7 @@
     } catch (error) {
       if (error.status !== 401) {
         notice(`${error.message} 可刷新此页重新连接，文字已保留。`, true);
-        ui["empty-frame"].textContent = "Ubuntu 桌面尚未连接。";
+        ui["empty-frame"].textContent = `${hostName} 桌面尚未连接。`;
       }
     }
   }

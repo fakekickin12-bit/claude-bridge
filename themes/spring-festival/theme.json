@@ -1,0 +1,37 @@
+{
+  "name": "春节",
+  "description": "灯笼、祥云和红金配色的浅色主题。",
+  "mode": "light",
+  "accent": "#C8102E",
+  "colors": {
+    "window": "#FBEFE2",
+    "heading": "#8A0F1F",
+    "border": "#EBCFB3",
+    "statusbar": "#F6E3CE",
+    "terminal_bg": "#5A0F18",
+    "terminal_text": "#FFEFD6"
+  },
+  "background": "background.svg",
+  "app_icon": "app-icon.svg",
+  "icons": {
+    "send": "M12 2v2M8.5 4h7M12 6c-4.6 0-6 3-6 6s1.4 6 6 6 6-3 6-6-1.4-6-6-6ZM9.5 18h5M12 18v4M10 6.6c-1.4 2.2-1.4 8.6 0 10.8M14 6.6c1.4 2.2 1.4 8.6 0 10.8"
+  },
+  "chime": [
+    [
+      523.25,
+      0.1
+    ],
+    [
+      587.33,
+      0.1
+    ],
+    [
+      659.25,
+      0.1
+    ],
+    [
+      783.99,
+      0.22
+    ]
+  ]
+}

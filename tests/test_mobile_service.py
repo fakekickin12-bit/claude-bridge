@@ -421,6 +421,7 @@ def test_match_current_reads_open_task_without_ready_or_navigation(backend):
     assert "draft" not in result["result"]["target"] and "password" not in result["result"]["target"]
     assert backend.service.reply["context"] == "e" * 64
     assert backend.service.reply["text"] == "Current running task reply" and backend.service.reply["generating"]
+    assert backend.service.reply["preserved"] is False
     assert [name for name, _ in backend.remote.calls] == ["match_current", "capture"]
     assert not backend.translator.translations and not backend.translator.reply_translations
     assert not backend.service.receipt_due and not (backend.directory / "history").exists()
@@ -1485,3 +1486,231 @@ def test_device_cli_only_prints_local_note_path_or_safe_device_metadata(backend,
     if token in revoked_output or code in revoked_output:
         raise AssertionError("The revocation CLI exposed an authentication credential")
     assert backend.client.get("/api/state").status_code == 401
+
+
+def staged_upload(backend, headers, name="synthetic.png", content=None):
+    if content is None:
+        import io
+        from PIL import Image
+        buffer = io.BytesIO()
+        Image.new("RGB", (32, 32), "#2466ae").save(buffer, "PNG")
+        content = buffer.getvalue()
+    uploaded = backend.client.post("/api/uploads", headers=headers, files={"file": (name, content, "image/png")})
+    assert uploaded.status_code == 200
+    return uploaded.json()["id"]
+
+
+def test_released_uploads_are_deleted_but_a_waiting_job_keeps_its_files(backend):
+    headers = login(backend)
+    discarded, waiting, shared = (staged_upload(backend, headers, f"synthetic-{index}.png") for index in range(3))
+    folder = backend.directory / "mobile" / "uploads"
+    assert all((folder / identifier).is_dir() for identifier in (discarded, waiting, shared))
+    # A queued send still needs its attachment; its draft may already be gone in the browser.
+    backend.service.enqueue(request("send", english="Inspect attachment", expected_context=CONTEXT,
+                                    attachment_ids=[waiting]))
+    released = backend.client.post("/api/uploads/release", headers=headers,
+                                   json={"ids": [discarded, waiting, "0" * 32, discarded]})
+    assert released.status_code == 200
+    assert released.json() == {"released": [discarded, "0" * 32], "kept": [waiting]}
+    assert not (folder / discarded).exists(), "The discarded draft's copy is gone"
+    assert (folder / waiting).is_dir() and (folder / shared).is_dir(), "Copies still in use stay available"
+    assert backend.service.attachment_paths([waiting, shared])
+    with pytest.raises(core.BridgeError, match="附件已不可用"):
+        backend.service.attachment_paths([discarded])
+    assert backend.remote.count("send") == 0 and backend.translator.translations == []
+
+    # The route needs the device session, the page origin and its CSRF token.
+    assert backend.client.post("/api/uploads/release", headers={"Origin": ORIGIN}, json={"ids": [shared]}).status_code == 403
+    assert backend.client.post("/api/uploads/release", headers=headers, json={"ids": []}).status_code == 422
+    assert backend.client.post("/api/uploads/release", headers=headers, json={"ids": ["../outside"]}).json() == {
+        "released": [], "kept": []}
+    assert (folder / shared).is_dir()
+
+
+def test_generated_previews_are_removed_after_each_send_and_at_startup(backend, monkeypatch):
+    headers = login(backend)
+    backend.remote.mode = "Code"
+    backend.remote.native_attachments = True
+    backend.service.target = {"mode": "Code", "capabilities": {"native_attachments": True}}
+    upload = staged_upload(backend, headers)
+    previews = backend.directory / "mobile" / "attachments"
+    seen = []
+
+    def upload_bundle(client, bundle):
+        seen.append([entry["role"] for entry in bundle["files"]])
+        assert (previews / bundle["batch_id"]).is_dir(), "Previews exist while the upload runs"
+        return [{"name": "synthetic.png", "kind": "image", "remote_path": "/synthetic/synthetic.png"}]
+
+    monkeypatch.setattr(mobile, "upload_bundle", upload_bundle)
+    result = run(backend, request("send", english="Inspect attachment", expected_context=CONTEXT,
+                                  attachment_ids=[upload], auto_enter=False))
+    assert result["state"] == "pasted" and seen == [["original", "preview"]]
+    assert not any(previews.iterdir()), "Generated previews do not outlive the send"
+    assert (backend.directory / "mobile" / "uploads" / upload).is_dir(), "The staged attachment stays for its draft"
+
+    # A failed send cleans up as well, and a restart sweeps what a crash left behind.
+    backend.remote.send_error = core.BridgeError("Synthetic SSH timeout")
+    failed = run(backend, request("send", english="Inspect attachment", expected_context=CONTEXT,
+                                  attachment_ids=[upload], auto_enter=False))
+    assert failed["state"] == "unknown" and not any(previews.iterdir())
+    leftover = previews / ("9" * 32) / "item"
+    leftover.mkdir(parents=True)
+    (leftover / "image-preview.jpg").write_bytes(b"synthetic preview")
+    mobile.MobileBridge(backend.directory, ssh_factory=backend.remote.client, translator_factory=backend.translator.factory)
+    assert not any(previews.iterdir())
+    assert backend.remote.count("send") == 2, "Cleanup never repeats a delivery"
+
+
+def test_cached_live_reply_segments_replay_in_one_job_without_new_model_calls(backend):
+    sentences = [f"Synthetic progress sentence number {index} is complete and ready.\n\n" for index in range(40)]
+    text = "".join(sentences)
+    # First pass, as during generation: one paid segment per request.
+    jobs = 0
+    while True:
+        result = run(backend, live_reply(backend, text, generating=False))["result"]
+        jobs += 1
+        if result["complete"]:
+            break
+    paid = len(backend.translator.reply_translations)
+    assert jobs == paid > 3
+    translated = result["translated_text"]
+
+    # After a restart the reply is still growing, so the whole-reply cache key
+    # does not match; every finished segment must come back from its own cache.
+    restarted = mobile.MobileBridge(backend.directory, ssh_factory=backend.remote.client,
+                                   translator_factory=backend.translator.factory)
+    grown = text + "A new unfinished tail"
+    restarted.target = {"context": CONTEXT, "ready": True, "mode": "Code"}
+    restarted.accept_capture({"context": CONTEXT, "text": grown, "generating": True, "mode": "Code"}, CONTEXT)
+    payload = live_reply(backend, text, generating=False).model_dump()
+    replayed = restarted.translate_reply(payload)
+    # A captured reply has no trailing line break, so the finished pass ended without one.
+    assert replayed["translated_source"] == text and replayed["translated_text"] == translated + "\n\n"
+    assert replayed["text"] == translated + "\n\nA new unfinished tail"
+    assert not replayed["complete"] and not replayed["next_ready"]
+    assert len(backend.translator.reply_translations) == paid, "Replay is free: no segment is translated twice"
+    assert backend.remote.count("send") == 0
+
+
+def test_reply_job_post_answers_itself_when_the_worker_finishes_quickly(backend, monkeypatch):
+    headers = login(backend)
+    payload = live_reply(backend, "A complete synthetic sentence for the waiting request.\n\n", generating=False)
+    # Without a running worker the request must not wait at all.
+    started = time.monotonic()
+    queued = backend.client.post("/api/jobs", headers=headers, json=payload.model_dump())
+    assert queued.status_code == 200 and queued.json()["state"] == "queued"
+    assert time.monotonic() - started < 1
+    assert backend.service.run_next_job()
+
+    # With a live worker, the POST itself returns the finished translation.
+    monkeypatch.setattr(backend.service, "capture", lambda: None)
+    monkeypatch.setattr(backend.service, "worker_alive", lambda: True)
+    second = live_reply(backend, "Another complete synthetic sentence for the worker.\n\n", generating=False)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def work():
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not backend.service.run_next_job():
+                time.sleep(.01)
+        future = pool.submit(work)
+        answered = backend.client.post("/api/jobs", headers=headers, json=second.model_dump())
+        future.result()
+    assert answered.status_code == 200 and answered.json()["state"] == "translated"
+    assert answered.json()["result"]["complete"]
+    assert backend.remote.count("send") == 0
+
+
+def voice_backend(backend, tmp_path, **plan):
+    """Point the saved settings at a stand-in recognizer; return its call log."""
+    from voice_fixture import fake_program
+    program, model, calls = fake_program(tmp_path / "voice-program", **plan)
+    config = core.load_config(backend.directory / "config.json")
+    config["voice"] = {"binary": program, "model": model, "language": "zh"}
+    core.atomic_json(backend.directory / "config.json", config)
+    return calls
+
+
+def synthetic_recording(seconds=1.0):
+    import voice
+    from voice_fixture import tone
+    return voice.pcm_to_wav(tone(seconds), 16000, 1, "s16")
+
+
+def test_voice_input_is_recognized_on_this_pc_and_never_touches_ubuntu_or_the_translator(backend, tmp_path):
+    headers = login(backend)
+    assert backend.client.get("/api/state").json()["capabilities"]["voice_input"] is False
+    unconfigured = backend.client.post("/api/voice", headers=headers, content=synthetic_recording())
+    assert unconfigured.status_code == 400 and "语音识别程序" in unconfigured.json()["detail"]
+
+    calls = voice_backend(backend, tmp_path, text="请检查这个合成项目。")
+    assert backend.client.get("/api/state").json()["capabilities"]["voice_input"] is True
+    spoken = backend.client.post("/api/voice", headers={**headers, "Content-Type": "audio/wav"}, content=synthetic_recording())
+    assert spoken.status_code == 200 and spoken.json() == {"text": "请检查这个合成项目。"}
+    assert spoken.headers["cache-control"] == "no-store"
+    assert len(calls()) == 1 and calls()[0]["args"][4:6] == ["-l", "zh"]
+    assert list((backend.directory / "voice-runs").iterdir()) == [], "No recording is kept"
+    assert backend.remote.calls == [] and backend.translator.translations == [] and backend.translator.reply_translations == []
+    with backend.service.database() as db:
+        assert db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0, "Speech is not stored as a job or send record"
+
+
+def test_voice_input_requires_the_paired_device_and_valid_bounded_audio(backend, tmp_path):
+    import voice
+    headers = login(backend)
+    calls = voice_backend(backend, tmp_path)
+    recording = synthetic_recording()
+    assert backend.client.post("/api/voice", headers={"Origin": ORIGIN}, content=recording).status_code == 403
+    assert backend.client.post("/api/voice", headers={**headers, "Origin": "https://other.example.test"},
+                               content=recording).status_code == 403
+    backend.client.cookies.clear()
+    assert backend.client.post("/api/voice", headers=headers, content=recording).status_code == 401
+    headers = login(backend)
+    invalid = backend.client.post("/api/voice", headers=headers, content=b"RIFF-not-a-recording")
+    assert invalid.status_code == 400 and "WAV" in invalid.json()["detail"]
+    too_long = backend.client.post("/api/voice", headers=headers, content=b"\0" * (voice.MAX_WAV_BYTES + 1))
+    assert too_long.status_code == 413 and "录音过长" in too_long.json()["detail"]
+    assert calls() == [], "Rejected requests never start the recognizer"
+
+
+def test_only_one_voice_recognition_runs_at_a_time(backend, tmp_path):
+    headers = login(backend)
+    voice_backend(backend, tmp_path)
+    assert backend.service.voice_lock.acquire(blocking=False)
+    try:
+        busy = backend.client.post("/api/voice", headers=headers, content=synthetic_recording())
+    finally:
+        backend.service.voice_lock.release()
+    assert busy.status_code == 409 and "正在识别" in busy.json()["detail"]
+    assert backend.client.post("/api/voice", headers=headers, content=synthetic_recording()).status_code == 200
+
+
+def test_reply_kept_by_the_helper_reaches_the_phone_with_its_status(backend):
+    """While one row of the turn cannot be attributed, the helper returns the reply it verified earlier."""
+    kept = "本轮有一条消息的归属尚未确认，已保留此前确认的本轮回复；确认后会继续补齐。"
+    backend.remote.context = "e" * 64
+    backend.remote.reply.update(text="Verified so far", mode="Code", generating=True, scope="current_turn", message_count=1,
+                                turn_id="d" * 64, read_status="ready", partial=True, preserved=True, read_reason=kept)
+    assert run(backend, mobile.JobRequest(id=uuid.uuid4().hex, action="match_current"))["state"] == "submitted"
+    reply = backend.service.reply
+    assert reply["text"] == "Verified so far" and reply["turn_id"] == "d" * 64 and reply["context"] == "e" * 64
+    assert reply["preserved"] is True and reply["read_reason"] == kept and reply["read_status"] == "ready"
+    # Only a real flag from the helper counts.
+    backend.remote.reply.update(preserved="yes")
+    assert run(backend, mobile.JobRequest(id=uuid.uuid4().hex, action="match_current"))["state"] == "submitted"
+    assert backend.service.reply["preserved"] is False
+
+
+def test_a_helper_that_needs_updating_stops_the_send_before_anything_is_delivered(backend):
+    """The SSH client refuses to use an Ubuntu helper of another revision; the phone's draft stays a draft."""
+    original = backend.remote.action
+
+    def outdated(action, **values):
+        if action == "check_ready":
+            raise core.HelperUpdateError("Ubuntu 上的 Bridge 助手与本程序不一致，自动更新没有成功。草稿已保留。")
+        return original(action, **values)
+
+    backend.remote.action = outdated
+    job = run(backend, request("send", english="Synthetic instruction to keep", expected_context=CONTEXT, auto_enter=True))
+    assert job["state"] == "failed" and "助手" in job["error"]
+    assert backend.remote.count("send") == 0 and not backend.service.receipt_due
+    records = [json.loads(path.read_text(encoding="utf-8")) for path in (backend.directory / "history").glob("*.json")]
+    assert all(record.get("state") == "not_sent" for record in records), "Recorded, if at all, as not sent"

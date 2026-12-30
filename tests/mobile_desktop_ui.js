@@ -102,7 +102,9 @@ async function harness(options = {}) {
   const context = {document, fetch, crypto: crypto.webcrypto, AbortController, structuredClone, console, Date: Clock,
     sessionStorage: {getItem: key => storage.get(key) || null, setItem: (key, value) => storage.set(key, value)},
     setTimeout: (fn, delay) => { timers.set(++timerId, {fn, delay}); return timerId; }, clearTimeout: id => timers.delete(id),
-    setInterval: () => ++timerId, window: {innerHeight: 1180, innerWidth: 820, visualViewport, addEventListener: (type, fn) => windowEvents.set(type, fn)}};
+    URLSearchParams,
+    setInterval: () => ++timerId, window: {innerHeight: 1180, innerWidth: 820, visualViewport, location: {search: options.search || ""},
+      addEventListener: (type, fn) => windowEvents.set(type, fn)}};
   context.globalThis = context;
   vm.createContext(context);
   const instrumented = source.replace(/\}\)\(\);\s*$/, "globalThis.test={readFrame,sendInput,queryInput,point,imageRect,validFrame,pointerDown,pointerUp,pointerMove,controls,get state(){return {pending,frame,frameLoaded,frameBusy,inputBusy,authenticated,scale,viewerId,displayedImageHash,pureMode,manualFrame}}};})();");
@@ -330,11 +332,51 @@ async function harness(options = {}) {
     assert.ok(!pure.document.documentElement.classes.has("pure-screen"));
     assert.equal(pure.calls.filter(c => c.url.endsWith("/input")).length, 0, "Exit gesture must never click Ubuntu");
   }
+  // Smoothness: read again quickly while the picture changes, ease off while it is still.
+  {
+    const live = await harness();
+    const delays = () => [...live.timers.values()].map(value => value.delay);
+    await live.read();
+    assert.deepEqual(delays(), [120], "A changed picture is followed by a fast read");
+    const expected = [250, 500, 1000, 1000];
+    for (const delay of expected) {
+      await live.read();
+      assert.equal(live.test.state.frameLoaded, true);
+      assert.deepEqual(delays(), [delay], "An unchanged picture backs off step by step");
+    }
+    assert.equal(live.ui.screen.srcAssignments, 1, "Unchanged pictures are not decoded again");
+    live.service.hash = "e".repeat(64);
+    await live.read();
+    assert.deepEqual(delays(), [120], "A new picture restores the fast pace");
+    assert.equal(live.ui.screen.srcAssignments, 2);
+    for (const call of live.calls.filter(c => c.url.startsWith("/api/desktop/"))) {
+      assert.ok(!("target" in call.body), "Ubuntu requests keep the shape an older backend accepts");
+    }
+    assert.match(live.ui.notice.textContent, /Ubuntu 当前桌面/);
+  }
+
+  // The Windows host uses the same cockpit page: named requests and its own saved state.
+  {
+    const win = await harness({search: "?target=windows"});
+    await win.read();
+    assert.match(win.ui.notice.textContent, /Windows 当前桌面/);
+    win.test.pointerDown(event(1, 500, 300)); win.test.pointerUp(event(1, 500, 300)); await win.runTimers(300);
+    const requests = win.calls.filter(c => c.url.startsWith("/api/desktop/"));
+    assert.ok(requests.some(c => c.url.endsWith("/input")), "The click reached the host");
+    for (const call of requests) assert.equal(call.body.target, "windows");
+    assert.match(win.ui.notice.textContent, /操作已完成|Windows/);
+    assert.ok(win.storage.has("claude-bridge.desktop.windows.v1") && !win.storage.has(storageKey),
+      "An unconfirmed Windows input is never mixed up with an Ubuntu one");
+    win.windowEvents.get("pagehide")({persisted: false});
+    await settle();
+    assert.equal(win.calls.at(-1).url, "/api/desktop/close");
+    assert.equal(win.calls.at(-1).body.target, "windows");
+  }
   const css = fs.readFileSync(path.join(web, "desktop.css"), "utf8");
   for (const item of ["desktop-header", "desktop-tools", "notice", "input-panel", "pointer-mark", "empty-frame"]) {
     assert.ok(css.includes(`.pure-screen .${item}`), `Pure screen must hide ${item}`);
   }
   assert.ok(css.includes(".viewport:fullscreen") && css.includes(".viewport:-webkit-full-screen"));
 
-  console.log("Mobile desktop UI: paired CSRF, fresh frames/hash reuse, letterbox coordinates, touch modes/pinch, original-id recovery, draft preservation, stale/hidden guards and lease close OK");
+  console.log("Mobile desktop UI: paired CSRF, fresh frames/hash reuse, letterbox coordinates, touch modes/pinch, original-id recovery, draft preservation, stale/hidden guards, lease close, adaptive frame pace and the Windows host target OK");
 })().catch(error => { console.error(error); process.exitCode = 1; });

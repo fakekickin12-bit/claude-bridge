@@ -277,3 +277,51 @@ def test_current_turn_old_row_rewrite_rejects_newer_row_pending_result():
     assert stream.consumed == 0
     assert not stream.accept(pending_second, {"text": "不应跳过改写后的第一条"})
     assert stream.next_chunk()["source"].startswith(revised)
+
+
+def test_segment_boundaries_stay_pinned_so_cached_translations_keep_matching():
+    """Cached translations are keyed by segment text; faster chunking must cut at the same places."""
+    import hashlib
+    import json
+
+    parts = []
+    for index in range(60):
+        parts.append(f"Step {index} inspected `module_{index}.py` and found no problem. 第 {index} 步已经完成！ Is anything left? ")
+        if index % 5 == 0:
+            parts.append("\n\n```python\nfor value in range(3):\n    print(value)\n```\n\n")
+        if index % 7 == 0:
+            parts.append("See https://example.com/docs/page?id=%d for details. " % index + "x" * 720 + " ")
+        if index % 9 == 0:
+            parts.append('He said "wait. not yet." and “稍等。再看看。” before continuing\n')
+    text = "".join(parts) + "final words without punctuation"
+    trace = []
+    for generating in (True, False):
+        stream = IncrementalReply()
+        for cut in (len(text) // 3, 2 * len(text) // 3, len(text)):
+            stream.sync(text[:cut], generating=generating or cut < len(text), scope="pin",
+                        code_blocks=["for value in range(3):\n    print(value)\n"])
+            while (chunk := stream.next_chunk()) is not None:
+                trace.append([chunk["offset"], chunk["end"], len(chunk["code_blocks"])])
+                assert stream.accept(chunk, {"text": "译"})
+        trace.append(stream.consumed)
+    # Recorded from the implementation before the speed-up.
+    assert len(trace) == 56
+    assert hashlib.sha256(json.dumps(trace).encode()).hexdigest() == "ed1e1aac9c439163ce96a7548ebea251b71e1abdf09de3e47d24e1622487a505"
+
+
+def test_long_finished_reply_is_segmented_without_rescanning_per_segment():
+    paragraph = "The synthetic task recorded each step and compared the output. No external service was contacted.\n\n"
+    stream = IncrementalReply().sync(paragraph * 1500, False, "long")
+    import reply_translations
+    scans = []
+    real = reply_translations._protected_ranges
+    reply_translations._protected_ranges = lambda *args: scans.append(1) or real(*args)
+    try:
+        segments = 0
+        while (chunk := stream.next_chunk()) is not None:
+            assert stream.accept(chunk, {"text": "译文"})
+            segments += 1
+    finally:
+        reply_translations._protected_ranges = real
+    assert segments > 100 and stream.complete
+    assert len(scans) == 1, "The text is analysed once, not once per segment"

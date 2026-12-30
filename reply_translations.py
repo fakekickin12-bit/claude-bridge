@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 
 from core import atomic_json, effective_reasoning_effort
@@ -100,6 +101,11 @@ def _protected_ranges(source, code_blocks):
     return merged, unfinished
 
 
+_PARAGRAPH_END = re.compile(r"\n[ \t\r]*\n[ \t\r\n]*")
+_SENTENCE_END = re.compile(r'''(?:[.!?](?:["'”’\)\]]*)|[。！？](?:["'”’\)\]]*))(?:[ \t\r\n]+|(?=$))''')
+_SPACE_RUN = re.compile(r"\s+")
+
+
 class IncrementalReply:
     """Translate only the newly completed part of the latest native reply.
 
@@ -118,6 +124,8 @@ class IncrementalReply:
         self.scope = ""
         self.code_blocks = []
         self._segments = []
+        self._analysis_key = None
+        self._analysis = None
 
     @property
     def consumed(self):
@@ -139,9 +147,11 @@ class IncrementalReply:
         source = source if isinstance(source, str) else ""
         if scope != self.scope:
             self._segments.clear()
-        else:
+        elif not source.startswith(self.source[:self.consumed]):
             # Preserve only whole accepted chunks whose original bytes still
             # agree. Rewrites solely in the unprocessed tail retain all work.
+            # (A reply that only grew keeps every chunk; that case is one
+            # comparison instead of one copy of the text per chunk.)
             keep = 0
             for segment in self._segments:
                 if source[:segment["end"]] != self.source[:segment["end"]]:
@@ -181,13 +191,14 @@ class IncrementalReply:
             # model request, or leave a finished reply permanently pending.
             self._segments.append({"end": len(self.source), "text": tail})
             return None
-        protected, unfinished = _protected_ranges(self.source, self.code_blocks)
+        protected, lefts, unfinished, boundaries = self._boundaries()
         ceiling = unfinished if self.generating and unfinished is not None else len(self.source)
         if ceiling <= start:
             return None
 
         def safe(position):
-            return not any(left < position < right for left, right in protected)
+            index = bisect_left(lefts, position) - 1
+            return index < 0 or position >= protected[index][1]
 
         limit = min(start + self.MAX_CHUNK, ceiling)
         # A final, reasonably sized tail can be flushed without waiting for
@@ -195,25 +206,28 @@ class IncrementalReply:
         if not self.generating and ceiling <= limit:
             end = ceiling
         else:
-            boundaries = {match.end() for match in re.finditer(r"\n[ \t\r]*\n[ \t\r\n]*", self.source)}
-            boundaries.update(match.end() for match in re.finditer(
-                r'''(?:[.!?](?:["'”’\)\]]*)|[。！？](?:["'”’\)\]]*))(?:[ \t\r\n]+|(?=$))''', self.source))
-            if unfinished is not None:
-                boundaries.add(unfinished)
-            options = [position for position in boundaries if start < position <= limit and safe(position)
-                       and len(self.source[start:position].strip()) >= self.MIN_SENTENCE]
-            end = max(options) if options else None
+            window = boundaries[bisect_right(boundaries, start):bisect_right(boundaries, limit)]
+            end = next((position for position in reversed(window) if safe(position)
+                        and len(self.source[start:position].strip()) >= self.MIN_SENTENCE), None)
             if end is None and ceiling - start >= self.WORD_BREAK_MIN:
-                words = [match.end() for match in re.finditer(r"\s+", self.source)
-                         if start + self.WORD_BREAK_MIN <= match.end() <= limit and safe(match.end())]
+                words = []
+                for match in _SPACE_RUN.finditer(self.source, start):
+                    if match.end() > limit:
+                        break
+                    if match.end() >= start + self.WORD_BREAK_MIN and safe(match.end()):
+                        words.append(match.end())
                 end = max(words) if words else None
             if end is None and ceiling - start > self.MAX_CHUNK:
                 # A large atomic code block, URL, or unbroken token may exceed
                 # the normal limit. Never split such a literal to meet a cap.
                 candidates = [right for left, right in protected if start < right <= ceiling
                               and not self.source[start:left].strip()]
-                candidates.extend(match.end() for match in re.finditer(r"\s+", self.source)
-                                  if limit < match.end() <= ceiling and safe(match.end()))
+                for match in _SPACE_RUN.finditer(self.source, limit):
+                    if match.end() > ceiling:
+                        break
+                    if match.end() > limit and safe(match.end()):
+                        candidates.append(match.end())
+                        break
                 end = min(candidates) if candidates else (ceiling if not self.generating else None)
         if end is None or end <= start:
             return None
@@ -233,6 +247,19 @@ class IncrementalReply:
         return {"source": value, "raw_source": raw, "prefix": self.source[:start],
                 "offset": start, "end": end, "scope": self.scope,
                 "code_blocks": blocks}
+
+    def _boundaries(self):
+        """Literal ranges and sentence ends of the current text, found once per text."""
+        key = (self.source, tuple(self.code_blocks))
+        if self._analysis_key != key:
+            protected, unfinished = _protected_ranges(self.source, self.code_blocks)
+            ends = {match.end() for match in _PARAGRAPH_END.finditer(self.source)}
+            ends.update(match.end() for match in _SENTENCE_END.finditer(self.source))
+            if unfinished is not None:
+                ends.add(unfinished)
+            self._analysis_key = key
+            self._analysis = (protected, [left for left, _ in protected], unfinished, sorted(ends))
+        return self._analysis
 
     def accept(self, chunk, result):
         if not isinstance(chunk, dict) or not isinstance(result, dict):

@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -12,6 +13,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -422,7 +425,14 @@ def defaults():
     return {"schema_version": 2, "provider": "OpenAI", "profiles": {name: make_profile(name) for name in PRESETS},
             "ssh": {"host": "ubuntu", "session": "bridge-desktop", "cwd": "~/ClaudeBridgeWorkspace",
                     "transport": "desktop", "desktop_bin": "claude-desktop"}, "auto_enter": False,
-            "pane_sizes": [460, 280], "auto_translate_reply": False}
+            "pane_sizes": [460, 280], "auto_translate_reply": False, "reply_sound": True,
+            # Offline voice input: paths to a local whisper.cpp program and model.
+            "voice": {"binary": "", "model": "", "language": "zh"},
+            # Optional second cockpit target: a remote Windows host reached by SSH.
+            "windows": {"host": ""},
+            # Appearance: "light" (white menus) or "dark", and the accent colour.
+            "theme": {"mode": "light", "accent": "#2466AE", "pack": "", "background": "theme", "background_file": "", "card_opacity": 90, "glass_tint": ""},
+            "sound": {"choice": "default", "volume": 100, "name": ""}}
 
 
 def mobile_settings(data_dir=None):
@@ -461,6 +471,8 @@ def load_config(path=None):
         except (OSError, ValueError):
             raise BridgeError(f"配置文件无法读取，请检查：{path}") from None
     config["ssh"] = {**defaults()["ssh"], **config["ssh"], "transport": "desktop"}
+    config["voice"] = {**defaults()["voice"], **(config["voice"] if isinstance(config.get("voice"), dict) else {})}
+    config["windows"] = {**defaults()["windows"], **(config["windows"] if isinstance(config.get("windows"), dict) else {})}
     return config
 
 
@@ -490,19 +502,143 @@ def delivery_fingerprint(text, batch, context, enter):
     return hashlib.sha256(json.dumps([text, batch, context, bool(enter)]).encode()).hexdigest()
 
 
-BOOTSTRAP = """import json,os,pathlib,sys,tempfile
-r=json.load(sys.stdin)
+HELPER_FILES = ("remote.py", "desktop_remote.py", "desktop_stream.py")
+
+# Installs the helper files on Ubuntu. Its input is read as UTF-8 bytes whatever the session's locale is,
+# so the helper's text arrives exactly as it was sent. It works under the helper's own input lock so a send in progress is never
+# caught between two versions. Each file is written beside its target and moved into place. What ends
+# up on disk is hashed again; if that is not the revision that was sent, or anything fails on the way,
+# the previous files are put back. Nothing else in the helper's folder (receipts, cursors, uploads)
+# is touched.
+BOOTSTRAP = """import hashlib,json,os,pathlib,sys,tempfile
+try:import fcntl
+except ImportError:fcntl=None
+r=json.loads(sys.stdin.buffer.read().decode('utf-8'))
+names=('remote.py','desktop_remote.py','desktop_stream.py')
+if sorted(r['sources'])!=sorted(names):raise ValueError('invalid helper')
 p=pathlib.Path.home()/'.local/share/claude-bridge'
 p.mkdir(parents=True,exist_ok=True,mode=0o700)
 os.chmod(p,0o700)
-for name,source in r['sources'].items():
- if name not in ('remote.py','desktop_remote.py','desktop_stream.py'):raise ValueError('invalid helper')
- fd,tmp=tempfile.mkstemp(dir=p)
- with os.fdopen(fd,'w',encoding='utf-8') as f:f.write(source)
- os.chmod(tmp,0o700)
- os.replace(tmp,p/name)
-print(json.dumps({'ok':True,'path':str(p/'remote.py')}))
+def rev():
+ d=hashlib.sha256()
+ for n in names:
+  try:h=hashlib.sha256((p/n).read_bytes()).hexdigest()
+  except OSError:h='-'
+  d.update((n+'\\0'+h+'\\n').encode())
+ return d.hexdigest()
+def put(n,data):
+ fd,t=tempfile.mkstemp(dir=p,prefix='.helper-')
+ try:
+  with os.fdopen(fd,'wb') as f:f.write(data)
+  os.chmod(t,0o700);os.replace(t,p/n)
+ finally:
+  if os.path.exists(t):os.unlink(t)
+before=rev()
+lock=open(p/'desktop.lock','a')
+if fcntl:
+ try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+ except OSError:
+  lock.close()
+  print(json.dumps({'ok':False,'busy':True,'revision':before,'error':'busy'}));sys.exit(0)
+old={};done=[]
+for n in names:
+ try:old[n]=(p/n).read_bytes()
+ except OSError:old[n]=None
+def restore():
+ for n in done:
+  if old[n] is None:
+   try:os.unlink(p/n)
+   except OSError:pass
+  else:put(n,old[n])
+try:
+ for n in names:
+  done.append(n);put(n,r['sources'][n].encode('utf-8'))
+ after=rev()
+except BaseException:
+ restore();lock.close();raise
+if r.get('revision') and after!=r['revision']:
+ restore();now=rev();lock.close()
+ print(json.dumps({'ok':False,'error':'verify','revision':now,'written':after}));sys.exit(0)
+lock.close()
+print(json.dumps({'ok':True,'path':str(p/'remote.py'),'revision':after,'previous':before}))
 """
+
+# Starts the helper only if the files on Ubuntu are exactly the ones this program carries. It hashes
+# them where they are run, so it does not depend on what the installed helper says about itself:
+# two helpers with the same version text but different code have different revisions.
+GUARD = """import hashlib,json,pathlib,runpy,sys
+p=pathlib.Path.home()/'.local/share/claude-bridge'
+d=hashlib.sha256();f={}
+for n in ('remote.py','desktop_remote.py','desktop_stream.py'):
+ try:f[n]=hashlib.sha256((p/n).read_bytes()).hexdigest()
+ except OSError:f[n]=None
+ d.update((n+'\\0'+(f[n] or '-')+'\\n').encode())
+if d.hexdigest()!=sys.argv[1]:
+ print(json.dumps({'ok':False,'not_submitted':True,'error':'helper revision mismatch','helper':{'revision':d.hexdigest(),'expected':sys.argv[1],'files':f}}))
+ sys.exit(0)
+sys.argv=[str(p/'remote.py')]+sys.argv[2:]
+sys.path.insert(0,str(p))
+runpy.run_path(sys.argv[0],run_name='__main__')
+"""
+LEGACY_HELPER = 'python3 "$HOME/.local/share/claude-bridge/remote.py"'
+# What may still be asked of a helper that could not be brought to this program's revision:
+# reading the receipt of a delivery that is already under way, and the connection test.
+UNVERIFIED_HELPER_ACTIONS = {"delivery_status", "probe"}
+HELPER_DEFER_SECONDS = 30
+HELPER_DEFER_LIMIT = 3
+HELPER_STATE = {}
+HELPER_LOCK = threading.Lock()        # guards HELPER_STATE; never held across an SSH call
+HELPER_INSTALL = threading.Lock()     # one update at a time, so two requests never both install
+HELPER_ORDER = itertools.count(1)     # the order of requests and installs; a clock is too coarse to tell them apart
+
+
+def helper_sources():
+    return {name: (RESOURCE_DIR / name).read_text(encoding="utf-8") for name in HELPER_FILES}
+
+
+def helper_revision(sources=None):
+    """One identity for the helper this program carries: a hash over the content of its files."""
+    sources = helper_sources() if sources is None else sources
+    digest = hashlib.sha256()
+    for name in HELPER_FILES:
+        digest.update((name + "\0" + hashlib.sha256(sources[name].encode("utf-8")).hexdigest() + "\n").encode())
+    return digest.hexdigest()
+
+
+def helper_command(*arguments, revision=None):
+    """The SSH command that runs the Ubuntu helper only when its files are this program's revision."""
+    return ("python3 -c " + shlex.quote(GUARD) + " " + (revision or helper_revision())
+            + "".join(" " + shlex.quote(argument) for argument in arguments))
+
+
+def helper_status(host):
+    """What this program knows about the helper on one host, for a status line: a copy, never the live record."""
+    with HELPER_LOCK:
+        return dict(HELPER_STATE.get(host, {"status": "unknown"}))
+
+
+def take_helper_notice(host):
+    """A one-time message about an update that was made, for the interface to show."""
+    with HELPER_LOCK:
+        return HELPER_STATE.get(host, {}).pop("notice", "")
+
+
+class HelperMismatch(BridgeError):
+    """The files on Ubuntu are not the ones this program carries; nothing was run."""
+    not_submitted = True
+    hint = "helper_update"
+
+    def __init__(self, details):
+        super().__init__("Ubuntu 上的 Bridge 助手与本程序不一致，需要先更新；尚未执行任何操作。")
+        files = details.get("files") if isinstance(details.get("files"), dict) else {}
+        self.files = {name: files.get(name) if isinstance(files.get(name), str) else None for name in HELPER_FILES}
+        self.revision = details.get("revision") if isinstance(details.get("revision"), str) else ""
+
+
+class HelperUpdateError(BridgeError):
+    """The helper is not at this program's revision and was not updated; drafts and deliveries are untouched."""
+    not_submitted = True
+    hint = "helper_update"
 
 
 class SSH:
@@ -539,19 +675,140 @@ class SSH:
         except ValueError:
             raise BridgeError("Ubuntu 未返回有效响应。请先点击“配置 Ubuntu”。") from None
         if not result.get("ok"):
+            if isinstance(result.get("helper"), dict):
+                raise HelperMismatch(result["helper"])
             error = BridgeError(result.get("error", "Ubuntu 操作失败"))
+            error.result = result
             error.not_submitted = result.get("not_submitted") is True
+            # A short machine-readable reason, for example "session_setup": the page has no session yet.
+            error.hint = result["hint"] if isinstance(result.get("hint"), str) else ""
             raise error
         return result
 
+    def write_helper(self):
+        """Put this program's helper files on Ubuntu and confirm that exactly they are now there.
+
+        Returns the installer's answer. Raises HelperUpdateError when Ubuntu is in the middle of
+        taking an instruction (nothing was changed) or when the result could not be confirmed
+        (the previous files were put back).
+        """
+        sources = helper_sources()
+        revision = helper_revision(sources)
+        try:
+            result = self.run("python3 -c " + shlex.quote(BOOTSTRAP), {"sources": sources, "revision": revision}, timeout=60)
+        except HelperMismatch:
+            raise
+        except BridgeError as exc:
+            answer = getattr(exc, "result", None) or {}
+            if answer.get("busy") is True:
+                error = HelperUpdateError("Ubuntu 正在接收另一条指令，Bridge 助手这次没有更新，也没有改动任何文件。")
+                error.busy = True
+                raise error from None
+            if answer.get("error") == "verify":
+                raise HelperUpdateError("Bridge 助手写入 Ubuntu 后内容核对不一致，已恢复原来的文件。") from None
+            raise HelperUpdateError("Bridge 助手没有更新到 Ubuntu：" + str(exc)[-600:]) from None
+        if result.get("revision") != revision:
+            raise HelperUpdateError("Bridge 助手更新后 Ubuntu 报告的修订与本程序不一致。")
+        return {**result, "expected": revision}
+
     def install(self):
-        sources = {name: (RESOURCE_DIR / name).read_text(encoding="utf-8") for name in ["remote.py", "desktop_remote.py", "desktop_stream.py"]}
-        self.run("python3 -c " + shlex.quote(BOOTSTRAP), {"sources": sources})
-        return self.action("setup", timeout=150)
+        """「配置 Ubuntu」: install or update the helper, confirm its revision, then let it set itself up."""
+        revision = helper_revision()
+        with HELPER_INSTALL:
+            try:
+                written = self.write_helper()
+            except HelperUpdateError as exc:
+                with HELPER_LOCK:
+                    HELPER_STATE[self.host] = {"status": "failed", "expected": revision, "message": str(exc)}
+                raise
+            with HELPER_LOCK:
+                HELPER_STATE[self.host] = {"status": "current", "expected": revision, "installed": True, "revision": revision,
+                                           "installed_at": next(HELPER_ORDER), "previous": written.get("previous", "")}
+        result = self.action("setup", timeout=150)
+        return {**result, "helper_revision": revision, "helper_previous": written.get("previous", "")}
+
+    def helper_action(self, action, timeout, kwargs, *, legacy=False):
+        return self.run(LEGACY_HELPER if legacy else helper_command(), {"action": action, **self.config, **kwargs}, timeout=timeout)
 
     def action(self, action: str, timeout=30, **kwargs):
-        return self.run('python3 "$HOME/.local/share/claude-bridge/remote.py"',
-                        {"action": action, **self.config, **kwargs}, timeout=timeout)
+        """Ask the Ubuntu helper for one action, after confirming it is the helper this program carries."""
+        started = next(HELPER_ORDER)
+        try:
+            result = self.helper_action(action, timeout, kwargs)
+        except HelperMismatch as mismatch:
+            mismatch.started = started
+            if self.update_helper(mismatch, action) == "unverified":
+                # Only a receipt read or the connection test: the delivery it belongs to must stay traceable.
+                return {**self.helper_action(action, timeout, kwargs, legacy=True), "helper_unverified": True}
+            try:
+                result = self.helper_action(action, timeout, kwargs)
+            except HelperMismatch:
+                message = "Bridge 助手更新后复核仍不一致，已停止自动更新。请点击「Ubuntu 客户端 → 配置 Ubuntu」后重试。"
+                with HELPER_LOCK:
+                    HELPER_STATE[self.host] = {"status": "failed", "expected": helper_revision(), "message": message}
+                raise HelperUpdateError(message + " 尚未执行任何操作，草稿已保留。") from None
+        if action in {"probe", "setup"} and isinstance(result, dict):
+            result.setdefault("helper_revision", helper_revision())
+        return result
+
+    def update_helper(self, mismatch, action):
+        """Bring an installed helper to this program's revision once; otherwise say plainly why not.
+
+        Returns "updated" when the helper was replaced and confirmed, or "unverified" when the action may
+        run on the helper as it is. Raises with the draft untouched in every other case. A failed update is
+        not tried again by itself, and a helper that changes again after an update is never fought over.
+        """
+        expected = helper_revision()
+        found = mismatch.revision[:12] or "未知"
+
+        def remember(value):
+            with HELPER_LOCK:
+                HELPER_STATE[self.host] = value
+
+        with HELPER_INSTALL:
+            with HELPER_LOCK:
+                state = dict(HELPER_STATE.get(self.host, {}))
+            if state.get("expected") != expected:
+                state = {}
+            if state.get("installed") and state.get("installed_at", 0) > getattr(mismatch, "started", 0):
+                return "updated"        # Another request of this program updated it after this one had begun.
+            if mismatch.files.get("remote.py") is None:
+                raise HelperUpdateError("Ubuntu 上还没有安装 Bridge 助手。请先点击「Ubuntu 客户端 → 配置 Ubuntu」。")
+            blocked = ""
+            if state.get("installed"):
+                blocked = (f"Ubuntu 上的 Bridge 助手在本程序更新之后又被换成了另一个修订（{found}）。"
+                           "很可能是另一个版本不同的 Bridge 程序（例如手机后台）也在使用这台 Ubuntu。"
+                           "请先把它们更新到同一版本，再点击「Ubuntu 客户端 → 配置 Ubuntu」。")
+                state.update(status="conflict", message=blocked)
+            elif state.get("status") == "failed":
+                blocked = state.get("message", "") + " 不会自动重试；请点击「Ubuntu 客户端 → 配置 Ubuntu」。"
+            elif state.get("status") == "deferred" and time.monotonic() < state.get("retry_after", 0):
+                blocked = state.get("message", "")
+            if blocked:
+                remember({**state, "expected": expected, "found": mismatch.revision})
+                if action in UNVERIFIED_HELPER_ACTIONS:
+                    return "unverified"
+                raise HelperUpdateError(blocked)
+            try:
+                written = self.write_helper()
+            except HelperUpdateError as exc:
+                if getattr(exc, "busy", False) and state.get("deferrals", 0) + 1 < HELPER_DEFER_LIMIT:
+                    message = str(exc) + " 稍后会再试一次；尚未发送，草稿已保留。"
+                    remember({"status": "deferred", "expected": expected, "found": mismatch.revision,
+                              "deferrals": state.get("deferrals", 0) + 1, "message": message,
+                              "retry_after": time.monotonic() + HELPER_DEFER_SECONDS})
+                else:
+                    message = (f"Ubuntu 上的 Bridge 助手（修订 {found}）与本程序（修订 {expected[:12]}）不一致，自动更新没有成功："
+                               + str(exc) + " 草稿、发送记录和 Ubuntu 上的会话都没有改动。")
+                    remember({"status": "failed", "expected": expected, "found": mismatch.revision, "message": message})
+                    message += " 不会自动重试；请点击「Ubuntu 客户端 → 配置 Ubuntu」。"
+                if action in UNVERIFIED_HELPER_ACTIONS:
+                    return "unverified"
+                raise HelperUpdateError(message) from None
+            remember({"status": "current", "expected": expected, "installed": True, "revision": expected,
+                      "installed_at": next(HELPER_ORDER), "previous": written.get("previous", ""),
+                      "notice": f"Ubuntu 上的 Bridge 助手已更新并核对：修订 {found} → {expected[:12]}。"})
+            return "updated"
 
 
 def send_fingerprint(text: str, target: dict, attachments=None):

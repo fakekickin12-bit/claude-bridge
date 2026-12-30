@@ -1,0 +1,48 @@
+{
+  "name": "液态玻璃",
+  "description": "透明的厚玻璃面板、带投影的紫色和青色胶囊按钮、白色胶囊控件和彩色玻璃回复区；玻璃里面的颜色可以自选。",
+  "mode": "light",
+  "accent": "#7357F0",
+  "style": "glass",
+  "glass": {
+    "tint": "#FFFFFF",
+    "second": "#22A391",
+    "opacity": 22,
+    "glow": [
+      "#F7B9CC",
+      "#B7A6F6",
+      "#8FE1D8"
+    ]
+  },
+  "colors": {
+    "window": "#ECE5DE",
+    "heading": "#1B1A22",
+    "text": "#22212B",
+    "muted": "#6B6874",
+    "menubar": "#F5F0EB",
+    "menu": "#FFFFFF",
+    "statusbar": "#E9E2DB",
+    "tab": "#E6DFD9"
+  },
+  "background": "background.svg",
+  "app_icon": "app-icon.svg",
+  "icons": {
+    "chat-plus": "M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18ZM12 8v8M8 12h8",
+    "file-plus": "M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18ZM12 8v8M8 12h8"
+  },
+  "chime": [
+    [
+      1318.51,
+      0.07
+    ],
+    [
+      1760.0,
+      0.07
+    ],
+    [
+      2093.0,
+      0.2
+    ]
+  ],
+  "check_icon": "check.svg"
+}

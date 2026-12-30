@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -9,61 +10,103 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, QThreadPool, QTimer, Qt, Signal, QUrl
-from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QFont, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtCore import QBuffer, QByteArray, QEvent, QObject, QPoint, QPointF, QRectF, QSize, QRunnable, QSignalBlocker, QThreadPool, QTimer, Qt, Signal, QUrl
+from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QFont, QIcon, QImage, QImageReader, QKeySequence, QLinearGradient, QPainterPath, QPainter, QPalette, QPen, QPixmap, QShortcut
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
-    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSplitter, QTabWidget, QToolButton,
+    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QSplitter, QTabWidget, QToolButton,
     QVBoxLayout, QWidget, QStyle, QStyleOptionComboBox)
 
 from core import (APP_DIR, DATA_DIR, PRESETS, BridgeError, CodexTranslator, SSH, Translator, history_record, load_config,
-                  atomic_json, delivery_fingerprint, effective_reasoning_effort, make_profile, protect_key,
-                  reasoning_options, save_config, send_fingerprint, unprotect_key, validate_text)
-from media import build_bundle, check_cancel, compose_prompt, kind, upload_bundle
+                  delivery_fingerprint, effective_reasoning_effort, make_profile, protect_key,
+                  helper_revision, helper_sources, reasoning_options, save_config, send_fingerprint, take_helper_notice,
+                  unprotect_key, validate_text)
+from media import build_bundle, check_cancel, compose_prompt, discard_bundle, kind, upload_bundle
+from drafts import DraftStore, history_references, new_draft_id
+import brand
+import notify
+import theme
+import themepacks
+import voice
+from desktop_link import WindowsHost, host_name
 from device_auth import pairing_url
 from reply_translations import IncrementalReply, ReplyCache, translation_key, translation_revision
 
-STYLE = """
-QWidget { color: #192E47; font-family: 'Microsoft YaHei UI'; font-size: 13px; }
-QMainWindow, QDialog { background: #EDF2F7; }
-QLabel#brand { font-size: 26px; font-weight: 700; color: #173D68; }
-QLabel#subtitle, QLabel#muted { color: #60758C; }
-QLabel#muted[attention="true"] { color: #956600; background: #FFF2BD; padding: 3px 5px; border-radius: 4px; font-weight: 600; }
-QLabel#section { font-size: 16px; font-weight: 600; }
-QLabel#badge { background: #D6E5F7; color: #285B91; padding: 7px 12px; border-radius: 12px; }
-QPlainTextEdit { background: white; border: 1px solid #CAD7E5; border-radius: 7px;
-    padding: 12px; selection-background-color: #BCD7FA; }
-QPlainTextEdit:focus { border: 1px solid #3577C6; }
-QPlainTextEdit#terminal { background: #172F48; color: #D6E7F8; font-family: Consolas; font-size: 14px; }
-QSplitter#conversationSplitter::handle:vertical { background: #D4DFEC; border-radius: 4px; margin: 3px 0; }
-QSplitter#conversationSplitter::handle:vertical:hover { background: #83A6CD; }
-QLineEdit, QComboBox { background: #FFFFFF; border: 1px solid #BDCCDE; border-radius: 5px;
-    padding: 7px 9px; min-height: 20px; }
-QComboBox::drop-down { width: 24px; border: 0; }
-QPushButton { background: #FAFCFF; border: 1px solid #BCCBDE; border-radius: 6px;
-    padding: 9px 15px; font-weight: 500; }
-QPushButton:hover { background: #E4EEFB; border-color: #759BC9; }
-QPushButton:pressed { background: #C9DFF8; }
-QPushButton#primary { background: #2466AE; color: white; border-color: #2466AE; font-weight: 600; }
-QPushButton#primary:hover { background: #1C5797; }
-QPushButton#replyTranslate:checked { background: #2466AE; color: white; border-color: #2466AE; }
-QPushButton:disabled { color: #9CACBD; background: #E5EBF2; border-color: #D0DAE5; }
-QListWidget { background: transparent; border: 0; outline: 0; }
-QListWidget::item { padding: 11px 7px; border-bottom: 1px solid #CDD9E6; }
-QListWidget::item:selected { background: #C5D9F0; color: #173D68; border-radius: 4px; }
-QTabWidget::pane { border: 0; padding: 12px 2px; }
-QTabBar::tab { padding: 10px 22px; background: #DFE8F2; }
-QTabBar::tab:selected { background: #FFFFFF; }
-QCheckBox { spacing: 7px; }
-QStatusBar { background: #DDE7F1; }
-QMenuBar { background: #E2EAF3; padding: 2px 5px; }
-QMenuBar::item { padding: 5px 12px; }
-QMenuBar::item:selected, QMenu::item:selected { background: #C5D9F0; }
-QMenu { background: #FAFCFF; border: 1px solid #BCCBDE; }
-QMenu::item { padding: 8px 24px; }
-"""
+# The colours in use. Light with white menus by default; see theme.py for dark and custom accents.
+PALETTE = theme.palette()
+STYLE = theme.qss(PALETTE)
+PACK = None          # The theme pack in use, or None for the basic theme.
+CARD_ALPHA = 255     # Cards become slightly see-through over a background image.
+BACKGROUND_IMAGES = "图片 (*.png *.jpg *.jpeg *.webp *.bmp)"
+BACKGROUND_LIMIT = 40 * 1024 * 1024
+BACKGROUND_EDGE = 2560
+
+
+def resolve_look(config):
+    """The saved appearance as what gets painted: theme pack, colours, background image and card opacity."""
+    saved = theme.settings(config.get("theme"))
+    pack = themepacks.discover()[0].get(saved["pack"]) if saved["pack"] else None
+    background = None
+    if saved["background"] == "custom" and saved["background_file"] and (DATA_DIR / "backgrounds" / saved["background_file"]).is_file():
+        background = DATA_DIR / "backgrounds" / saved["background_file"]
+    elif saved["background"] != "none" and pack:
+        background = pack["background"]
+    # Cards are see-through over a picture, and always in a glass-style theme.
+    opacity = saved["card_opacity"] if background or (pack and pack["style"] == "glass") else 100
+    return pack, theme.see_through(theme.palette(saved, pack), opacity), background, opacity
+
+
+def import_background(source, data_dir=None):
+    """Copy the user's picture into Bridge's data as the window background and return its file name.
+
+    The picture is read with its camera rotation applied, reduced to a size a
+    window can use, and stored as a new file; the user's own file is never changed.
+    """
+    source = Path(source)
+    try:
+        if not 0 < source.stat().st_size <= BACKGROUND_LIMIT:
+            raise BridgeError("图片为空或超过 40 MB。")
+    except OSError:
+        raise BridgeError("找不到这张图片。") from None
+    reader = QImageReader(str(source))
+    reader.setAutoTransform(True)
+    reader.setDecideFormatFromContent(True)
+    size = reader.size()
+    if not size.isValid() or size.width() < 64 or size.height() < 64 or size.width() * size.height() > 120_000_000:
+        raise BridgeError("无法读取这张图片，或图片尺寸不合适。请使用 PNG、JPG、WebP 或 BMP 图片。")
+    if max(size.width(), size.height()) > BACKGROUND_EDGE:
+        reader.setScaledSize(size.scaled(BACKGROUND_EDGE, BACKGROUND_EDGE, Qt.AspectRatioMode.KeepAspectRatio))
+    image = reader.read()
+    if image.isNull():
+        raise BridgeError("无法读取这张图片。请使用 PNG、JPG、WebP 或 BMP 图片。")
+    encoded = QBuffer()
+    encoded.open(QBuffer.OpenModeFlag.WriteOnly)
+    kind_ = "png" if image.hasAlphaChannel() else "jpg"
+    if not image.save(encoded, "PNG" if kind_ == "png" else "JPG", -1 if kind_ == "png" else 90):
+        raise BridgeError("无法保存背景图片。")
+    data = bytes(encoded.data())
+    folder = Path(data_dir or DATA_DIR) / "backgrounds"
+    folder.mkdir(parents=True, exist_ok=True)
+    name = f"custom-{hashlib.sha256(data).hexdigest()[:12]}.{kind_}"
+    temporary = folder / (name + ".tmp")
+    temporary.write_bytes(data)
+    os.replace(temporary, folder / name)
+    return name
+
+
+def sweep_backgrounds(keep, data_dir=None):
+    """Remove imported backgrounds that are no longer the saved one."""
+    folder = Path(data_dir or DATA_DIR) / "backgrounds"
+    for file in folder.glob("custom-*") if folder.is_dir() else ():
+        if file.name != keep and file.is_file():
+            try:
+                file.unlink()
+            except OSError:
+                pass
 
 REPLY_READ_TIMEOUT = 60
+WINDOW_TITLE = "Claude Bridge · 中文指令直达 Ubuntu"
 
 
 def label(text, name=None, wrap=False):
@@ -87,10 +130,13 @@ def confirmed_delivery(receipt, identity, enter):
     return None
 
 
-def button(text, callback, primary=False):
+def button(text, callback, primary=False, glyph=None):
     widget = QPushButton(text)
     if primary:
         widget.setObjectName("primary")
+    if glyph:
+        widget.setIcon(line_icon(glyph, PALETTE["on_accent"] if primary else None))
+        widget.setProperty("glyph", glyph)
     widget.clicked.connect(callback)
     return widget
 
@@ -99,37 +145,466 @@ def menu_text(value):
     return str(value).replace("&", "&&")
 
 
-def icon():
-    image = QPixmap(64, 64)
-    image.fill(QColor("#2466AE"))
-    painter = QPainter(image)
-    painter.setPen(QColor("white"))
-    painter.setFont(QFont("Segoe UI", 26, QFont.Weight.Bold))
-    painter.drawText(image.rect(), Qt.AlignmentFlag.AlignCenter, "B")
-    painter.end()
-    return QIcon(image)
+def icon(alert=False):
+    """The window and taskbar icon: the theme pack's own, or the Bridge mark.
+
+    While a reply is waiting to be seen it is always the amber Bridge mark, in every theme.
+    """
+    result = QIcon()
+    themed = None
+    if not alert and PACK and PACK.get("app_icon"):
+        try:
+            themed = QSvgRenderer(QByteArray(PACK["app_icon"].read_bytes()))
+        except OSError:
+            themed = None
+        themed = themed if themed is not None and themed.isValid() else None
+    for size in (16, 20, 24, 32, 40, 48, 64, 128, 256):
+        renderer = themed or QSvgRenderer(QByteArray(brand.icon_svg(alert, small=size <= 24).encode("utf-8")))
+        image = QPixmap(size, size)
+        image.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        renderer.render(painter, QRectF(0, 0, size, size))
+        painter.end()
+        result.addPixmap(image)
+    return result
 
 
-def attachment_icon():
-    image = QPixmap(24, 24)
-    image.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(image)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(QPen(QColor("#285B91"), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-    from PySide6.QtGui import QPainterPath
-    path = QPainterPath()
-    path.moveTo(9, 13)
-    path.lineTo(15, 7)
-    path.cubicTo(18, 4, 22, 8, 19, 11)
-    path.lineTo(10, 20)
-    path.cubicTo(5, 25, -1, 18, 4, 13)
-    path.lineTo(13, 4)
-    path.cubicTo(18, -1, 25, 6, 20, 11)
-    painter.translate(1, 0)
-    painter.scale(.85, .85)
-    painter.drawPath(path)
-    painter.end()
-    return QIcon(image)
+class HintLabel(QLabel):
+    """A one-line note that never widens the window; the full text is in its tooltip.
+
+    With hide_when_empty the label takes no room at all until it has something to say.
+    """
+    def __init__(self, hide_when_empty=False):
+        super().__init__()
+        self.hide_when_empty = hide_when_empty
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
+        if hide_when_empty:
+            self.setVisible(False)
+
+    def setText(self, text):
+        super().setText(text)
+        self.setToolTip(text)
+        if self.hide_when_empty:
+            self.setVisible(bool(text))
+
+    def clear(self):
+        self.setText("")
+
+
+class StatusBadge(QLabel):
+    """The state pill in the header. Its colour follows what its text says."""
+    GOOD = {"已发送到客户端", "已载入客户端草稿"}
+    WARN = {"结果未确认", "待重新翻译", "操作未完成", "请先设置连接"}
+
+    def setText(self, text):
+        super().setText(text)
+        tone = "good" if text in self.GOOD else "warn" if text in self.WARN else "busy" if text.startswith("正在") else "idle"
+        if self.property("tone") != tone:
+            self.setProperty("tone", tone)
+            self.style().unpolish(self)
+            self.style().polish(self)
+
+
+def use_theme(colours):
+    """Apply one palette to the whole application: the stylesheet, and the colours of natively drawn parts."""
+    application = QApplication.instance()
+    native = QPalette()
+    roles = QPalette.ColorRole
+    for role, key in ((roles.Window, "window"), (roles.WindowText, "text"), (roles.Base, "surface"), (roles.AlternateBase, "inset"),
+                      (roles.Text, "text"), (roles.Button, "control"), (roles.ButtonText, "text"), (roles.ToolTipBase, "menu"),
+                      (roles.ToolTipText, "text"), (roles.Highlight, "accent"), (roles.HighlightedText, "on_accent"),
+                      (roles.PlaceholderText, "muted"), (roles.Link, "accent_text")):
+        native.setColor(role, QColor(colours[key]))
+    for role in (roles.Text, roles.WindowText, roles.ButtonText):
+        native.setColor(QPalette.ColorGroup.Disabled, role, QColor(colours["disabled_text"]))
+    application.setPalette(native)
+    sheet = theme.qss(colours)
+    if colours.get("style") == "glass" and PACK and PACK.get("check_icon"):
+        # The tick of a checked box comes from the theme pack.
+        sheet += 'QWidget#backdrop QCheckBox::indicator:checked { image: url("%s"); }\n' % PACK["check_icon"].as_posix().replace('"', "")
+    application.setStyleSheet(sheet)
+
+
+def line_icon(name, colour=None):
+    """One of the shared line icons in the theme's colour, also in the grey used for disabled entries."""
+    result = QIcon()
+    for mode, tint in ((QIcon.Mode.Normal, colour or PALETTE["accent_text"]), (QIcon.Mode.Disabled, PALETTE["disabled_text"])):
+        themed = themepacks.icon_svg(PACK, name, tint)
+        renderer = QSvgRenderer(QByteArray(themed.encode("utf-8"))) if themed else None
+        if renderer is None or not renderer.isValid():
+            renderer = QSvgRenderer(QByteArray(brand.line_icon_svg(name, tint).encode("utf-8")))
+        for size in (16, 20, 24, 32, 40):
+            image = QPixmap(size, size)
+            image.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(image)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            renderer.render(painter, QRectF(0, 0, size, size))
+            painter.end()
+            result.addPixmap(image, mode)
+    return result
+
+
+def glass_kind(control):
+    """What a button is made of in a glass-style theme: accent glass, second-colour glass, or clear glass."""
+    if control.objectName() == "primary" or (control.isCheckable() and control.isChecked()):
+        return "accent"
+    return "second" if control.property("glass") == "secondary" else "clear"
+
+
+def glass_tone(kind):
+    """The colour and density (0-1) of the glass, and the colour of what is written on it."""
+    dark = PALETTE["mode"] == "dark"
+    if kind == "accent":
+        return QColor(PALETTE["accent"]), int(PALETTE["accent_glass"]) / 100, QColor(PALETTE["on_accent"])
+    if kind == "second":
+        return QColor(PALETTE["glass_second"]), int(PALETTE["second_glass"]) / 100, QColor(PALETTE["on_second"])
+    return QColor("#FFFFFF"), 0.14 if dark else 0.30, QColor(PALETTE["text"])
+
+
+def paint_glass_shadow(painter, box, kind, lowered=False):
+    """The shadow a glass pill casts on the pane under it: down and to the right, and coloured by the glass."""
+    colour, _density, _ink = glass_tone(kind)
+    red, green, blue = (int(value) for value in PALETTE["shadow"].split(","))
+    if kind != "clear":
+        # Light that passed through coloured glass: the shadow takes the colour of the glass.
+        red, green, blue = (round(colour.red() * 0.72 + red * 0.28), round(colour.green() * 0.72 + green * 0.28),
+                            round(colour.blue() * 0.72 + blue * 0.28))
+    height = box.height()
+    reach = 0.45 if lowered else 1.0
+    dx, dy = height * 0.26 * reach, height * 0.44 * reach
+    radius = height / 2
+    strength = float(PALETTE["shadow_strength"]) * (1.15 if kind != "clear" else 0.8)
+    painter.setPen(Qt.PenStyle.NoPen)
+    # Many thin layers, each a little smaller than the last, make one soft-edged shadow.
+    layers = 12
+    for index in range(layers):
+        spread = height * 0.34 * (1 - index / (layers - 1)) - height * 0.04
+        painter.setBrush(QColor(red, green, blue, min(255, round(7.5 * strength))))
+        painter.drawRoundedRect(box.adjusted(-spread + dx, -spread + dy, spread + dx, spread + dy),
+                                max(1.0, radius + spread), max(1.0, radius + spread))
+    # Glass gathers light: a brighter streak inside the shadow.
+    glow = QColor(colour).lighter(125) if kind != "clear" else QColor("#FFFFFF")
+    glow.setAlpha(13 if kind != "clear" else 16)
+    painter.setBrush(glow)
+    for grow in (0.0, 0.05, 0.10, 0.15, 0.20):
+        inset = height * (0.62 - grow)
+        streak = box.adjusted(inset + dx, height * (0.60 - grow) + dy, -inset + dx, -height * (0.28 - grow) + dy)
+        if streak.width() > 2 and streak.height() > 1:
+            painter.drawRoundedRect(streak, streak.height() / 2, streak.height() / 2)
+
+
+def paint_glass_pill(painter, box, kind, *, hover=False, down=False, enabled=True, focus=False):
+    """A pill of glass: see-through, denser toward its lower edge, with light along the rim and across the top."""
+    colour, density, _ink = glass_tone(kind)
+    if not enabled:
+        density *= 0.45
+    elif hover:
+        density = min(1.0, density + 0.08)
+    if down:
+        density = min(1.0, density + 0.10)
+    radius = box.height() / 2
+    shape = QPainterPath()
+    shape.addRoundedRect(box, radius, radius)
+
+    def tone(amount, lift=0.0):
+        mixed = QColor(round(colour.red() + (255 - colour.red()) * lift), round(colour.green() + (255 - colour.green()) * lift),
+                       round(colour.blue() + (255 - colour.blue()) * lift))
+        mixed.setAlphaF(max(0.0, min(1.0, amount)))
+        return mixed
+
+    body = QLinearGradient(box.topLeft(), box.bottomLeft())
+    body.setColorAt(0.0, tone(density * 0.86, 0.22))
+    body.setColorAt(0.5, tone(density, 0.06))
+    body.setColorAt(1.0, tone(min(1.0, density * 1.22)))
+    painter.fillPath(shape, body)
+    painter.save()
+    painter.setClipPath(shape)
+    # Light across the top of the glass.
+    shine = QRectF(box.left() + box.height() * 0.22, box.top() + 1.6, box.width() - box.height() * 0.44, box.height() * 0.40)
+    gloss = QLinearGradient(shine.topLeft(), shine.bottomLeft())
+    gloss.setColorAt(0, QColor(255, 255, 255, 150 if enabled else 70))
+    gloss.setColorAt(1, QColor(255, 255, 255, 0))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(gloss)
+    painter.drawRoundedRect(shine, shine.height() / 2, shine.height() / 2)
+    # Light bent up from the lower edge.
+    lower = QLinearGradient(box.left(), box.bottom() - box.height() * 0.30, box.left(), box.bottom())
+    lower.setColorAt(0, QColor(255, 255, 255, 0))
+    lower.setColorAt(1, QColor(255, 255, 255, 70 if enabled else 30))
+    painter.fillPath(shape, lower)
+    painter.restore()
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    # The thickness of the glass: a slightly darker line just inside the lower edge,
+    depth = QLinearGradient(box.topLeft(), box.bottomLeft())
+    depth.setColorAt(0.45, QColor(colour.red() // 3, colour.green() // 3, colour.blue() // 3, 0))
+    depth.setColorAt(1.0, QColor(colour.red() // 3, colour.green() // 3, colour.blue() // 3, 60 if kind != "clear" else 34))
+    painter.setPen(QPen(depth, 1.2))
+    painter.drawRoundedRect(box.adjusted(2.2, 2.2, -2.2, -2.2), radius - 2.2, radius - 2.2)
+    # and a bright rim that catches the light at the top left and the lower right.
+    rim = QLinearGradient(box.topLeft(), box.bottomRight())
+    rim.setColorAt(0, QColor(255, 255, 255, 250))
+    rim.setColorAt(0.55, QColor(255, 255, 255, 120))
+    rim.setColorAt(1, QColor(255, 255, 255, 225))
+    painter.setPen(QPen(rim, 1.5))
+    painter.drawRoundedRect(box.adjusted(0.75, 0.75, -0.75, -0.75), radius, radius)
+    if focus:
+        ring = QColor(PALETTE["focus"])
+        ring.setAlpha(210)
+        painter.setPen(QPen(ring, 1.6))
+        painter.drawRoundedRect(box.adjusted(2.6, 2.6, -2.6, -2.6), radius - 2.6, radius - 2.6)
+
+
+class GlassButtons(QObject):
+    """Draws the buttons of a glass-style theme as see-through glass, in place of their flat stylesheet look.
+
+    The shadow each button casts is painted by the pane it floats over (see Card), so this also tells
+    that pane to repaint when a button is pressed, shown, hidden, moved or switched.
+    """
+    RESHADOW = {QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.EnabledChange, QEvent.Type.Show,
+                QEvent.Type.Hide, QEvent.Type.Move, QEvent.Type.Resize}
+
+    def eventFilter(self, control, event):
+        kind = event.type()
+        if kind == QEvent.Type.Paint:
+            self.paint(control)
+            return True
+        if kind in self.RESHADOW:
+            parent = control.parentWidget()
+            while parent is not None and not isinstance(parent, Card):
+                parent = parent.parentWidget()
+            if parent is not None:
+                parent.update()
+        elif kind in (QEvent.Type.Enter, QEvent.Type.Leave):
+            control.update()
+        return False
+
+    def paint(self, control):
+        painter = QPainter(control)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        kind = glass_kind(control)
+        enabled = control.isEnabled()
+        box = QRectF(control.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        paint_glass_pill(painter, box, kind, hover=control.underMouse(), down=control.isDown(), enabled=enabled,
+                         focus=control.hasFocus() and control.focusPolicy() != Qt.FocusPolicy.NoFocus and bool(control.property("keyboardFocus")))
+        ink = glass_tone(kind)[2] if enabled else QColor(PALETTE["disabled_text"])
+        text = control.text() if not isinstance(control, QToolButton) or control.toolButtonStyle() != Qt.ToolButtonStyle.ToolButtonIconOnly else ""
+        font = control.font()
+        font.setBold(kind != "clear" or control.property("glass") == "plain")
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        icon = control.icon()
+        size = control.iconSize() if not icon.isNull() else QSize(0, 0)
+        gap = 6 if text and not icon.isNull() else 0
+        width = size.width() + gap + metrics.horizontalAdvance(text)
+        left = box.center().x() - width / 2 + (1 if control.isDown() else 0)
+        middle = box.center().y() + (1 if control.isDown() else 0)
+        if not icon.isNull():
+            icon.paint(painter, round(left), round(middle - size.height() / 2), size.width(), size.height(), Qt.AlignmentFlag.AlignCenter,
+                       QIcon.Mode.Normal if enabled else QIcon.Mode.Disabled)
+        if text:
+            area = QRectF(left + size.width() + gap, box.top(), metrics.horizontalAdvance(text) + 2, box.height())
+            area.moveTop(area.top() + (1 if control.isDown() else 0))
+            if kind != "clear" and enabled and ink.lightness() > 200:
+                # A white label on coloured glass gets a soft edge of the glass's own colour.
+                edge = QColor(glass_tone(kind)[0]).darker(170)
+                edge.setAlpha(150)
+                painter.setPen(edge)
+                painter.drawText(area.translated(0, 1), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+            painter.setPen(ink)
+            painter.drawText(area, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+        painter.end()
+
+
+class Card(QFrame):
+    """A raised white surface on the window background: the middle layer of the interface.
+
+    The soft shadow is painted here rather than with a graphics effect, which
+    would redraw every editor inside the card through an off-screen image.
+    """
+    EDGE = 6
+    GLASS_CORNER = 30
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("card")
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        area = QRectF(self.rect()).adjusted(self.EDGE, self.EDGE - 2, -self.EDGE, -self.EDGE)
+        red, green, blue = (int(value) for value in PALETTE["shadow"].split(","))
+        if PALETTE.get("style") == "glass":
+            self.paint_glass(painter, area, self.GLASS_CORNER)   # Its shadow is painted on the wall by the backdrop.
+            painter.end()
+            return
+        for spread, alpha in ((6, 5), (4, 8), (2, 12), (1, 16)):
+            painter.setBrush(QColor(red, green, blue, min(255, int(alpha * float(PALETTE["shadow_strength"])))))
+            painter.drawRoundedRect(area.adjusted(-spread, -spread + 2, spread, spread + 2), 12 + spread, 12 + spread)
+        painter.setPen(QPen(QColor(PALETTE["border"]), 1))
+        surface = QColor(PALETTE["surface"])
+        surface.setAlpha(CARD_ALPHA)
+        painter.setBrush(surface)
+        painter.drawRoundedRect(area, 12, 12)
+        painter.end()
+
+    def paint_glass(self, painter, area, corner):
+        """A thick slab of clear glass: the softened background, the glass colour, light on the edges."""
+        shape = QPainterPath()
+        shape.addRoundedRect(area, corner, corner)
+        painter.setClipPath(shape)
+        backdrop = getattr(self.window(), "backdrop", None)
+        if backdrop is not None and backdrop.has_image() and backdrop.isAncestorOf(self):
+            origin = self.mapTo(backdrop, QPoint(0, 0))
+            painter.drawPixmap(QPointF(-origin.x(), -origin.y()), backdrop.frosted())
+            backing = QColor(PALETTE["window"])
+            backing.setAlpha(int(PALETTE["glass_wash"]))
+            painter.fillPath(shape, backing)
+        else:
+            painter.fillPath(shape, QColor(PALETTE["window"]))
+        tint = QColor(PALETTE["glass_tint"])
+        tint.setAlpha(CARD_ALPHA)
+        painter.fillPath(shape, tint)
+        # Light falls from the top left and fades across the pane.
+        sheen = QLinearGradient(area.topLeft(), area.bottomRight())
+        for position, alpha in ((0.0, 80), (0.35, 12), (1.0, 0)):
+            sheen.setColorAt(position, QColor(255, 255, 255, alpha))
+        painter.fillPath(shape, sheen)
+        # The wells and the reply pane rest on the glass and cast a soft shadow down and to the right.
+        red, green, blue = (int(value) for value in PALETTE["shadow"].split(","))
+        strength = float(PALETTE["shadow_strength"])
+        painter.setPen(Qt.PenStyle.NoPen)
+        for well in self.findChildren(QPlainTextEdit):
+            if not well.isVisible():
+                continue
+            box = QRectF(well.mapTo(self, QPoint(0, 0)), well.size())
+            radius = 24 if well.objectName() == "terminal" else 20
+            keep = QPainterPath()
+            keep.addRoundedRect(box, radius, radius)
+            for spread, alpha in ((12, 5), (8, 8), (4, 11), (1, 14)):
+                shadow = QPainterPath()
+                shadow.addRoundedRect(box.adjusted(-spread + 5, -spread + 9, spread + 5, spread + 9), radius + spread, radius + spread)
+                painter.fillPath(shadow.subtracted(keep), QColor(red, green, blue, min(255, int(alpha * strength))))
+        # The glass buttons float above the pane: each casts its own shadow onto it.
+        for control in self.findChildren(QPushButton) + self.findChildren(QToolButton):
+            if control.isVisible() and control.property("glassPaint") and control.isEnabled():
+                paint_glass_shadow(painter, QRectF(control.mapTo(self, QPoint(0, 0)), control.size()), glass_kind(control),
+                                   lowered=control.isDown())
+        painter.setClipping(False)
+        # The edge of the slab: a bright outer rim, and the inner face of the glass a few pixels in.
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        rim = QLinearGradient(area.topLeft(), area.bottomRight())
+        rim.setColorAt(0, QColor(255, 255, 255, 250))
+        rim.setColorAt(0.5, QColor(255, 255, 255, 150))
+        rim.setColorAt(1, QColor(255, 255, 255, 225))
+        painter.setPen(QPen(rim, 2.2))
+        painter.drawRoundedRect(area.adjusted(1.1, 1.1, -1.1, -1.1), corner, corner)
+        inner = QLinearGradient(area.topLeft(), area.bottomRight())
+        inner.setColorAt(0, QColor(255, 255, 255, 110))
+        inner.setColorAt(0.6, QColor(255, 255, 255, 30))
+        inner.setColorAt(1, QColor(red, green, blue, 40))
+        painter.setPen(QPen(inner, 1.2))
+        painter.drawRoundedRect(area.adjusted(6, 6, -6, -6), corner - 5, corner - 5)
+
+    def notify_backdrop(self):
+        if PALETTE.get("style") == "glass":
+            self.update()   # The glass shows the part of the background that is now behind it,
+            backdrop = getattr(self.window(), "backdrop", None)
+            if backdrop is not None:
+                backdrop.update()   # and its shadow on the wall moves with it.
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self.notify_backdrop()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.notify_backdrop()
+
+
+class Backdrop(QWidget):
+    """The bottom layer of the window: the theme's or the user's own picture, scaled to cover it."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("backdrop")
+        self.path, self.vector, self.picture, self.fitted, self.frost = None, None, QImage(), QPixmap(), QPixmap()
+
+    def set_image(self, path):
+        self.path, self.vector, self.picture, self.fitted, self.frost = path, None, QImage(), QPixmap(), QPixmap()
+        if path is not None and path.suffix.lower() == ".svg":
+            renderer = QSvgRenderer(str(path))
+            self.vector = renderer if renderer.isValid() and not renderer.defaultSize().isEmpty() else None
+        elif path is not None:
+            reader = QImageReader(str(path))
+            reader.setAutoTransform(True)
+            size = reader.size()
+            if size.isValid() and max(size.width(), size.height()) > BACKGROUND_EDGE:
+                reader.setScaledSize(size.scaled(BACKGROUND_EDGE, BACKGROUND_EDGE, Qt.AspectRatioMode.KeepAspectRatio))
+            self.picture = reader.read()
+        self.update()
+
+    def has_image(self):
+        return self.vector is not None or not self.picture.isNull()
+
+    def frosted(self):
+        """The picture as seen through frosted glass, prepared once per window size."""
+        self.fit()
+        if self.frost.size() != self.fitted.size():
+            size = self.fitted.size()
+            small = self.fitted.scaled(max(1, size.width() // 10), max(1, size.height() // 10),
+                                       Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            self.frost = small.scaled(size, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            self.frost.setDevicePixelRatio(self.fitted.devicePixelRatio())
+        return self.frost
+
+    def paintEvent(self, event):
+        if self.width() < 1 or self.height() < 1 or not (self.has_image() or PALETTE.get("style") == "glass"):
+            return
+        painter = QPainter(self)
+        if self.has_image():
+            self.fit()
+            painter.drawPixmap(0, 0, self.fitted)
+        if PALETTE.get("style") == "glass":
+            self.paint_slab_shadows(painter)
+        painter.end()
+
+    def paint_slab_shadows(self, painter):
+        """The glass slabs stand off the wall: each casts a wide soft shadow down and to the right."""
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        red, green, blue = (int(value) for value in PALETTE["shadow"].split(","))
+        strength = float(PALETTE["shadow_strength"])
+        for card in self.findChildren(Card):
+            if not card.isVisible():
+                continue
+            area = QRectF(card.mapTo(self, QPoint(0, 0)), card.size()).adjusted(card.EDGE, card.EDGE - 2, -card.EDGE, -card.EDGE)
+            for spread, alpha in ((26, 3), (20, 5), (14, 8), (8, 11), (3, 13)):
+                painter.setBrush(QColor(red, green, blue, min(255, int(alpha * strength))))
+                painter.drawRoundedRect(area.adjusted(-spread + 13, -spread + 20, spread + 13, spread + 20),
+                                        card.GLASS_CORNER + spread, card.GLASS_CORNER + spread)
+
+    def fit(self):
+        ratio = self.devicePixelRatioF()
+        wanted = QSize(round(max(1, self.width()) * ratio), round(max(1, self.height()) * ratio))
+        if self.fitted.size() != wanted:
+            # Scale once per window size, not on every repaint.
+            source = self.vector.defaultSize() if self.vector is not None else self.picture.size()
+            cover = source.scaled(wanted, Qt.AspectRatioMode.KeepAspectRatioByExpanding)
+            self.fitted = QPixmap(wanted)
+            self.fitted.fill(QColor(PALETTE["window"]))
+            painter = QPainter(self.fitted)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            target = QRectF((wanted.width() - cover.width()) / 2, (wanted.height() - cover.height()) / 2, cover.width(), cover.height())
+            if self.vector is not None:
+                self.vector.render(painter, target)
+            else:
+                painter.drawImage(target, self.picture)
+            painter.end()
+            self.fitted.setDevicePixelRatio(ratio)
+            self.frost = QPixmap()
 
 
 class Signals(QObject):
@@ -161,6 +636,53 @@ class PromptEdit(QPlainTextEdit):
         super().insertFromMimeData(source)
 
 
+class VoiceRecorder(QObject):
+    """Microphone capture through Qt. Audio stays in memory until it is transcribed on this PC."""
+    full = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from PySide6.QtMultimedia import QAudioFormat, QAudioSource, QMediaDevices
+        device = QMediaDevices.defaultAudioInput()
+        if device.isNull():
+            raise BridgeError("未找到麦克风。请连接麦克风，并在 Windows 声音设置中启用。")
+        wanted = QAudioFormat()
+        wanted.setSampleRate(voice.RATE)
+        wanted.setChannelCount(1)
+        wanted.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+        self.format = wanted if device.isFormatSupported(wanted) else device.preferredFormat()
+        kinds = {QAudioFormat.SampleFormat.UInt8: "u8", QAudioFormat.SampleFormat.Int16: "s16",
+                 QAudioFormat.SampleFormat.Int32: "s32", QAudioFormat.SampleFormat.Float: "f32"}
+        self.kind = kinds.get(self.format.sampleFormat())
+        if self.kind is None or self.format.bytesPerFrame() <= 0:
+            raise BridgeError("麦克风的录音格式暂不支持，请在系统声音设置中改用常见格式。")
+        self.audio = QAudioSource(device, self.format, self)
+        self.stream = None
+        self.data = bytearray()
+        self.limit = voice.MAX_SECONDS * self.format.sampleRate() * self.format.bytesPerFrame()
+
+    def start(self):
+        self.stream = self.audio.start()
+        if self.stream is None or self.audio.error().name != "NoError":
+            raise BridgeError("麦克风无法打开。请检查 Windows 隐私设置是否允许桌面应用使用麦克风。")
+        self.stream.readyRead.connect(self.read)
+
+    def read(self):
+        if self.stream is not None:
+            self.data += bytes(self.stream.readAll().data())
+            if len(self.data) >= self.limit:
+                self.full.emit()
+
+    def seconds(self):
+        return len(self.data) / (self.format.sampleRate() * self.format.bytesPerFrame())
+
+    def stop(self):
+        self.read()
+        self.audio.stop()
+        self.stream = None
+        return bytes(self.data[:self.limit]), self.format.sampleRate(), self.format.channelCount(), self.kind
+
+
 class Job(QRunnable):
     def __init__(self, work):
         super().__init__()
@@ -172,6 +694,7 @@ class Job(QRunnable):
             result = self.work()
         except Exception as exc:
             message = str(exc) if isinstance(exc, BridgeError) else f"操作失败（{type(exc).__name__}）。请检查配置。"
+            self.hint = getattr(exc, "hint", "") if isinstance(exc, BridgeError) else ""
             self.signals.failed.emit(message)
         else:
             self.signals.done.emit(result)
@@ -187,12 +710,6 @@ class ModelSelector(QComboBox):
         self.setMaxVisibleItems(12)
         self.setAccessibleName("翻译模型")
         self.setToolTip("点击右侧箭头选择已读取的模型，也可直接输入模型名。")
-        self.setStyleSheet("""
-            QComboBox#modelSelector { padding-right: 36px; }
-            QComboBox#modelSelector::drop-down { width: 32px; background: #EDF3FA;
-                border-left: 1px solid #BDCCDE; border-top-right-radius: 4px; border-bottom-right-radius: 4px; }
-            QComboBox#modelSelector::down-arrow { image: none; }
-        """)
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -203,7 +720,7 @@ class ModelSelector(QComboBox):
         center = arrow.center()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(QColor("#285B91" if self.isEnabled() else "#9CACBD"), 2,
+        painter.setPen(QPen(QColor(PALETTE["accent_text"] if self.isEnabled() else PALETTE["disabled_text"]), 2,
                             Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         painter.drawLine(center.x() - 5, center.y() - 2, center.x(), center.y() + 3)
         painter.drawLine(center.x(), center.y() + 3, center.x() + 5, center.y() - 2)
@@ -303,12 +820,172 @@ class Settings(QDialog):
             self.remote_fields[key] = field
             remote_form.addRow(title, field)
         remote_form.addRow(label("发送到 Ubuntu 当前打开的 Claude 桌面对话，沿用客户端里的账户和模型。端口、私钥等沿用 Windows 的 ~/.ssh/config。", "muted", True))
+        self.windows_host = QLineEdit(self.config.get("windows", {}).get("host", ""))
+        self.windows_host.setPlaceholderText("可选，例如 office-pc；留空则不使用 Windows 远程桌面")
+        self.windows_host.setAccessibleName("Windows 主机 SSH 别名")
+        remote_form.addRow("Windows 主机 SSH 别名", self.windows_host)
+        remote_form.addRow(label("可选的第二台主机：一台开启了 OpenSSH 服务器的远程 Windows 电脑。保存后用「小工具 → 配置 Windows 主机」安装桌面助手，"
+                                 "即可像 Ubuntu 桌面一样在网页里查看和操作它的当前桌面。Bridge 不会向它发送 Claude 指令。", "muted", True))
         remote_form.addRow(label("首次使用：保存设置 → 配置 Ubuntu → 打开客户端。请在 Ubuntu 完成登录；发送前让目标对话保持空白输入框。", "muted", True))
         tabs.addTab(ssh, "Ubuntu / SSH")
         from mobile_devices import DevicePanel
         self.devices = DevicePanel(DATA_DIR, self)
         tabs.addTab(self.devices, "手机 / iPad 配对")
-        tabs.setCurrentIndex({"api": 0, "ssh": 1, "devices": 2}.get(section, 0))
+        voice_tab = QWidget()
+        voice_form = QFormLayout(voice_tab)
+        voice_form.setSpacing(14)
+        saved_voice = self.config.get("voice", {})
+        self.voice_fields = {}
+        for key, title, caption, pattern in [
+                ("binary", "识别程序", "选择 whisper.cpp 的 whisper-cli 可执行文件", "程序 (*.exe);;所有文件 (*)"),
+                ("model", "模型文件", "选择 ggml 模型文件", "模型 (*.bin);;所有文件 (*)")]:
+            field = QLineEdit(saved_voice.get(key, ""))
+            field.setPlaceholderText("留空时自动查找数据目录下的 voice 文件夹")
+            field.setAccessibleName("语音" + title)
+            row = QHBoxLayout()
+            row.addWidget(field, 1)
+            row.addWidget(button("浏览…", lambda checked=False, f=field, c=caption, p=pattern: self.browse_voice(f, c, p)))
+            self.voice_fields[key] = field
+            voice_form.addRow(title, row)
+        self.voice_language = QComboBox()
+        self.voice_language.setAccessibleName("语音识别语言")
+        for code, title in voice.LANGUAGES.items():
+            self.voice_language.addItem(title, code)
+        self.voice_language.setCurrentIndex(max(0, self.voice_language.findData(saved_voice.get("language", "zh"))))
+        voice_form.addRow("识别语言", self.voice_language)
+        voice_form.addRow(label("语音在本机离线识别，录音和文字都不会发送到任何服务，也不占用翻译额度。", "muted", True))
+        voice_form.addRow(label("需要自行准备 whisper.cpp 的 whisper-cli 程序和一个 ggml 模型（例如 ggml-small.bin，中文建议 small 或更大）。"
+                                "也可以把两者直接放进数据目录下的 voice 文件夹，路径留空即可。模型越大越准，也越慢。", "muted", True))
+        voice_form.addRow(label("手机 / iPad 网页的语音输入使用同一套本机程序；修改后请重启手机后台。", "muted", True))
+        tabs.addTab(voice_tab, "语音输入")
+        look = QWidget()
+        look_form = QFormLayout(look)
+        look_form.setSpacing(14)
+        saved_theme = theme.settings(self.config.get("theme"))
+        self.theme_mode = QComboBox()
+        self.theme_mode.setAccessibleName("界面模式")
+        for mode, title in theme.MODES.items():
+            self.theme_mode.addItem(title, mode)
+        self.theme_mode.setCurrentIndex(max(0, self.theme_mode.findData(saved_theme["mode"])))
+        self.packs, pack_problems = themepacks.discover()
+        self.theme_pack = QComboBox()
+        self.theme_pack.setAccessibleName("主题包")
+        self.fill_packs(saved_theme["pack"])
+        pack_row = QHBoxLayout()
+        pack_row.addWidget(self.theme_pack, 1)
+        pack_row.addWidget(button("导入主题包…", self.import_pack))
+        pack_row.addWidget(button("打开主题文件夹", self.open_pack_folder))
+        look_form.addRow("主题包", pack_row)
+        self.pack_note = label("；".join(pack_problems[:3]), "muted", True)
+        look_form.addRow("", self.pack_note)
+        look_form.addRow("界面模式", self.theme_mode)
+        self.theme_accent = saved_theme["accent"]
+        swatches = QHBoxLayout()
+        swatches.setSpacing(8)
+        self.accent_buttons = {}
+        for title, colour in theme.ACCENTS.items():
+            swatch = QPushButton()
+            swatch.setObjectName("swatch")
+            swatch.setToolTip(f"{title} {colour}")
+            swatch.setAccessibleName("主题色 " + title)
+            swatch.setStyleSheet(f"background: {colour}; border: 1px solid {colour};")
+            swatch.clicked.connect(lambda checked=False, colour=colour: self.choose_accent(colour))
+            self.accent_buttons[colour] = swatch
+            swatches.addWidget(swatch)
+        swatches.addWidget(button("自定义颜色…", self.pick_accent))
+        swatches.addStretch()
+        look_form.addRow("主题色", swatches)
+        self.accent_label = label("", "muted")
+        look_form.addRow("", self.accent_label)
+        self.background_choice = QComboBox()
+        self.background_choice.setAccessibleName("背景图片")
+        for value, title in theme.BACKGROUNDS.items():
+            self.background_choice.addItem(title, value)
+        self.background_choice.setCurrentIndex(max(0, self.background_choice.findData(saved_theme["background"])))
+        self.background_file = saved_theme["background_file"]
+        background_row = QHBoxLayout()
+        background_row.addWidget(self.background_choice, 1)
+        background_row.addWidget(button("选择图片…", self.pick_background))
+        look_form.addRow("背景图片", background_row)
+        self.background_note = label("", "muted", True)
+        look_form.addRow("", self.background_note)
+        self.card_opacity = QSlider(Qt.Orientation.Horizontal)
+        self.card_opacity.setAccessibleName("卡片不透明度")
+        self.card_opacity.setRange(10, 100)
+        self.card_opacity.setValue(saved_theme["card_opacity"])
+        self.card_opacity_label = label("", "muted")
+        self.card_opacity.valueChanged.connect(lambda value: self.card_opacity_label.setText(f"{value}%"))
+        self.card_opacity_label.setText(f"{self.card_opacity.value()}%")
+        opacity_row = QHBoxLayout()
+        opacity_row.addWidget(self.card_opacity, 1)
+        opacity_row.addWidget(self.card_opacity_label)
+        look_form.addRow("卡片不透明度", opacity_row)
+        self.glass_tint = saved_theme["glass_tint"]
+        self.glass_swatch = QPushButton()
+        self.glass_swatch.setObjectName("swatch")
+        self.glass_swatch.setAccessibleName("玻璃颜色")
+        self.glass_swatch.clicked.connect(self.pick_glass)
+        self.glass_pick = button("选择玻璃颜色…", self.pick_glass)
+        self.glass_reset = button("用主题自带的颜色", lambda: self.choose_glass(""))
+        glass_row = QHBoxLayout()
+        glass_row.setSpacing(8)
+        for widget in (self.glass_swatch, self.glass_pick, self.glass_reset):
+            glass_row.addWidget(widget)
+        glass_row.addStretch()
+        look_form.addRow("玻璃颜色", glass_row)
+        self.glass_note = label("", "muted", True)
+        look_form.addRow("", self.glass_note)
+        look_form.addRow("", button("恢复默认外观", self.reset_look))
+        look_form.addRow(label("默认是浅色界面，菜单为白色。主题包会一起更换配色、图标、背景、窗口图标和提示音；"
+                               "把新的主题包放进主题文件夹或用「导入主题包」即可使用，不需要更新程序。"
+                               "背景图片可以用主题自带的，也可以选自己的图片；调低卡片不透明度会让背景透出来。"
+                               "任务栏的黄色新回复图标不随主题变化。保存设置后立即生效。", "muted", True))
+        look_form.addRow(label("手机 / iPad 网页在各自的浏览器里单独选择外观。", "muted", True))
+        tabs.addTab(look, "外观")
+        self.choose_accent(self.theme_accent)
+        self.theme_pack.currentIndexChanged.connect(lambda _index: self.pack_chosen())
+        self.background_choice.currentIndexChanged.connect(lambda _index: self.refresh_look())
+        self.refresh_look()
+
+        sound_tab = QWidget()
+        sound_form = QFormLayout(sound_tab)
+        sound_form.setSpacing(14)
+        saved_sound = notify.settings(self.config.get("sound"))
+        self.sound_enabled = QCheckBox("读到新回复、或 Claude 等待你选择时播放提示音")
+        self.sound_enabled.setChecked(bool(self.config.get("reply_sound", True)))
+        sound_form.addRow("新消息提示音", self.sound_enabled)
+        self.sound_choice = QComboBox()
+        self.sound_choice.setAccessibleName("提示音来源")
+        for value, title in notify.CHOICES.items():
+            self.sound_choice.addItem(title, value)
+        self.sound_choice.setCurrentIndex(max(0, self.sound_choice.findData(saved_sound["choice"])))
+        self.sound_name = saved_sound["name"]
+        self.sound_pending = None
+        sound_row = QHBoxLayout()
+        sound_row.addWidget(self.sound_choice, 1)
+        sound_row.addWidget(button("导入声音文件…", self.import_sound))
+        sound_form.addRow("声音", sound_row)
+        self.sound_note = label("", "muted", True)
+        sound_form.addRow("", self.sound_note)
+        self.sound_volume = QSlider(Qt.Orientation.Horizontal)
+        self.sound_volume.setAccessibleName("提示音音量")
+        self.sound_volume.setRange(10, 100)
+        self.sound_volume.setValue(saved_sound["volume"])
+        self.sound_volume_label = label(f"{saved_sound['volume']}%", "muted")
+        self.sound_volume.valueChanged.connect(lambda value: self.sound_volume_label.setText(f"{value}%"))
+        volume_row = QHBoxLayout()
+        volume_row.addWidget(self.sound_volume, 1)
+        volume_row.addWidget(self.sound_volume_label)
+        sound_form.addRow("音量", volume_row)
+        sound_form.addRow("", button("试听", self.preview_sound))
+        sound_form.addRow(label("默认提示音是程序自带的两声短音。「跟随主题」使用当前主题包的提示音。"
+                                "自定义声音可导入 WAV 文件；电脑上有 ffmpeg 时也可以导入 MP3、M4A、OGG、FLAC。"
+                                f"超过 {notify.MAX_SECONDS} 秒的部分会被截去，原文件不会被改动。"
+                                "回复区的「提示音」勾选框是同一个开关。", "muted", True))
+        tabs.addTab(sound_tab, "提示音")
+        self.sound_choice.currentIndexChanged.connect(lambda _index: self.refresh_sound_note())
+        self.refresh_sound_note()
+        tabs.setCurrentIndex({"api": 0, "ssh": 1, "devices": 2, "voice": 3, "appearance": 4, "sound": 5}.get(section, 0))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存设置")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
@@ -324,6 +1001,161 @@ class Settings(QDialog):
 
     def deactivate(self, _result):
         self.active_dialog = False
+
+    def choose_accent(self, colour):
+        self.theme_accent = theme.settings({"accent": colour})["accent"]
+        named = {value: title for title, value in theme.ACCENTS.items()}
+        self.accent_label.setText(f"当前主题色：{named.get(self.theme_accent, '自定义')} {self.theme_accent}")
+
+    def fill_packs(self, selected):
+        blocker = QSignalBlocker(self.theme_pack)
+        self.theme_pack.clear()
+        self.theme_pack.addItem("基础主题（自选模式和主题色）", "")
+        for identifier, pack in sorted(self.packs.items(), key=lambda item: (not item[1]["builtin"], item[1]["name"])):
+            self.theme_pack.addItem(pack["name"] + ("" if pack["builtin"] else "（已导入）"), identifier)
+            self.theme_pack.setItemData(self.theme_pack.count() - 1, pack["description"], Qt.ItemDataRole.ToolTipRole)
+        self.theme_pack.setCurrentIndex(max(0, self.theme_pack.findData(selected)))
+        del blocker
+
+    def selected_pack(self):
+        return self.packs.get(self.theme_pack.currentData())
+
+    def pack_chosen(self):
+        pack = self.selected_pack()
+        if pack is not None and pack["style"] == "glass":
+            # Start from the see-through amount the theme was drawn for; the slider still changes it.
+            self.card_opacity.setValue(pack["glass"]["opacity"])
+        self.refresh_look()
+
+    def choose_glass(self, colour):
+        self.glass_tint = theme.settings({"glass_tint": colour})["glass_tint"]
+        self.refresh_look()
+
+    def pick_glass(self):
+        from PySide6.QtWidgets import QColorDialog
+        pack = self.selected_pack()
+        current = self.glass_tint or (pack["glass"]["tint"] if pack else "#FFFFFF")
+        colour = QColorDialog.getColor(QColor(current), self, "选择玻璃里面的颜色")
+        if colour.isValid():
+            self.choose_glass(colour.name())
+
+    def refresh_look(self):
+        """A theme pack brings its own mode and colour; say what each background choice will show."""
+        pack = self.selected_pack()
+        glass = pack is not None and pack["style"] == "glass"
+        for widget in (self.glass_swatch, self.glass_pick, self.glass_reset):
+            widget.setEnabled(glass)
+        shown = (self.glass_tint or pack["glass"]["tint"]) if glass else PALETTE["disabled_bg"]
+        self.glass_swatch.setStyleSheet(f"background: {shown}; border: 1px solid {PALETTE['border_strong']};")
+        self.glass_note.setText(
+            "只有玻璃风格的主题包（如「液态玻璃」）可以换玻璃颜色。" if not glass else
+            f"玻璃里面的颜色：{self.glass_tint}（自选）。深色会让文字自动变浅。「卡片不透明度」决定颜色有多浓。" if self.glass_tint else
+            f"玻璃里面的颜色：{pack['glass']['tint']}（主题自带）。可以换成任意颜色；「卡片不透明度」决定颜色有多浓。")
+        self.theme_mode.setEnabled(pack is None)
+        for swatch in self.accent_buttons.values():
+            swatch.setEnabled(pack is None)
+        if pack is not None:
+            self.accent_label.setText(f"由主题包「{pack['name']}」决定模式和主题色。")
+        else:
+            self.choose_accent(self.theme_accent)
+        choice = self.background_choice.currentData()
+        custom = self.background_file and (DATA_DIR / "backgrounds" / self.background_file).is_file()
+        self.background_note.setText(
+            ("已选择自己的图片。" if custom else "还没有选择图片，请点「选择图片…」。") if choice == "custom" else
+            "不显示背景图片。" if choice == "none" else
+            f"使用主题包「{pack['name']}」自带的背景。" if pack is not None and pack["background"] else
+            "当前主题没有背景图片。可以改用「自定义图片」。")
+
+    def import_pack(self):
+        path, _ = QFileDialog.getOpenFileName(self, "导入主题包", "", "主题包 (*.zip)")
+        if not path:
+            return
+        try:
+            identifier = themepacks.import_zip(path)
+        except BridgeError as exc:
+            QMessageBox.warning(self, "主题包未导入", str(exc))
+            return
+        self.packs, problems = themepacks.discover()
+        self.fill_packs(identifier)
+        self.pack_note.setText(f"已导入主题包「{self.packs[identifier]['name']}」。保存设置后生效。")
+        self.refresh_look()
+
+    def open_pack_folder(self):
+        folder = themepacks.user_folder()
+        folder.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def pick_background(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择背景图片", "", BACKGROUND_IMAGES)
+        if not path:
+            return
+        try:
+            self.background_file = import_background(path)
+        except BridgeError as exc:
+            QMessageBox.warning(self, "背景图片未更换", str(exc))
+            return
+        self.background_choice.setCurrentIndex(self.background_choice.findData("custom"))
+        self.refresh_look()
+
+    def reset_look(self):
+        self.theme_pack.setCurrentIndex(0)
+        self.theme_mode.setCurrentIndex(0)
+        self.background_choice.setCurrentIndex(self.background_choice.findData("theme"))
+        self.card_opacity.setValue(theme.DEFAULT_CARD_OPACITY)
+        self.glass_tint = ""
+        self.choose_accent(theme.DEFAULT_ACCENT)
+        self.refresh_look()
+
+    def custom_sound(self):
+        """The imported sound this dialog would save: one just imported, or the one already in use."""
+        return self.sound_pending if self.sound_pending is not None else notify.custom_file()
+
+    def refresh_sound_note(self):
+        choice = self.sound_choice.currentData()
+        pack = self.selected_pack()
+        self.sound_note.setText(
+            (f"自定义声音：{self.sound_name or '已导入'}" if self.custom_sound().is_file() else "还没有导入声音，请点「导入声音文件…」。")
+            if choice == "custom" else
+            ("使用主题包「%s」的提示音。" % pack["name"] if pack is not None and (pack["sound"] or pack["chime"])
+             else "当前主题没有自带提示音，会播放默认提示音。") if choice == "theme" else
+            "程序自带的两声短音。")
+
+    def import_sound(self):
+        path, _ = QFileDialog.getOpenFileName(self, "导入提示音", "", "声音文件 (*.wav *.mp3 *.m4a *.aac *.ogg *.opus *.flac *.wma)")
+        if not path:
+            return
+        from media import tool
+        pending = notify.custom_file().with_name("custom-new.wav")
+        try:
+            seconds = notify.import_sound(path, converter=tool("ffmpeg"), target=pending)
+        except BridgeError as exc:
+            QMessageBox.warning(self, "提示音未导入", str(exc))
+            return
+        self.sound_pending = pending
+        self.sound_name = f"{Path(path).name}（{seconds:.1f} 秒）"
+        self.sound_choice.setCurrentIndex(self.sound_choice.findData("custom"))
+        self.refresh_sound_note()
+        self.preview_sound()
+
+    def sound_settings(self):
+        return {"choice": self.sound_choice.currentData(), "volume": self.sound_volume.value(), "name": self.sound_name}
+
+    def preview_sound(self):
+        played = notify.play_chime(fallback=QApplication.beep, sound=self.sound_settings(), pack=self.selected_pack(),
+                                   custom=self.custom_sound())
+        if played != "file":
+            self.sound_note.setText("这台电脑现在无法播放声音文件，已改用系统提示音。" if played else "这台电脑现在无法播放声音。")
+
+    def pick_accent(self):
+        from PySide6.QtWidgets import QColorDialog
+        colour = QColorDialog.getColor(QColor(self.theme_accent), self, "选择主题色")
+        if colour.isValid():
+            self.choose_accent(colour.name())
+
+    def browse_voice(self, field, caption, pattern):
+        path, _ = QFileDialog.getOpenFileName(self, caption, field.text().strip(), pattern)
+        if path:
+            field.setText(path)
 
     def finish_job(self, job):
         if job in self.jobs:
@@ -537,11 +1369,37 @@ class Settings(QDialog):
             self.config["ssh"].update({k: f.text().strip() for k, f in self.remote_fields.items()})
             self.config["ssh"]["transport"] = "desktop"
             SSH(self.config["ssh"])
+            self.config["voice"] = {**{k: f.text().strip() for k, f in self.voice_fields.items()},
+                                    "language": self.voice_language.currentData()}
+            if self.background_choice.currentData() == "custom" and not (
+                    self.background_file and (DATA_DIR / "backgrounds" / self.background_file).is_file()):
+                raise BridgeError("背景图片选了「自定义图片」，但还没有选择图片。请点「选择图片…」，或改用其他背景。")
+            if self.sound_choice.currentData() == "custom" and not self.custom_sound().is_file():
+                raise BridgeError("提示音选了「自定义声音」，但还没有导入声音。请点「导入声音文件…」，或改用其他提示音。")
+            self.config["theme"] = {"mode": self.theme_mode.currentData(), "accent": self.theme_accent,
+                                    "pack": self.theme_pack.currentData(), "background": self.background_choice.currentData(),
+                                    "background_file": self.background_file, "card_opacity": self.card_opacity.value(),
+                                    "glass_tint": self.glass_tint}
+            self.config["sound"] = self.sound_settings()
+            self.config["reply_sound"] = self.sound_enabled.isChecked()
+            self.config["windows"] = {"host": self.windows_host.text().strip()}
+            if self.config["windows"]["host"]:
+                host_name(self.config["windows"]["host"])
+            if self.sound_pending is not None and self.sound_pending.is_file():
+                # A newly imported sound replaces the old one only now that the settings are being saved.
+                os.replace(self.sound_pending, notify.custom_file())
+                self.sound_pending = None
             save_config(self.config)
-        except BridgeError as exc:
-            QMessageBox.warning(self, "设置未保存", str(exc))
+            sweep_backgrounds(self.config["theme"]["background_file"])
+        except (BridgeError, OSError) as exc:
+            QMessageBox.warning(self, "设置未保存", str(exc) if isinstance(exc, BridgeError) else "无法写入设置或提示音文件。")
             return
         self.accept()
+
+    def reject(self):
+        if self.sound_pending is not None:
+            self.sound_pending.unlink(missing_ok=True)
+        super().reject()
 
 
 class ProjectPicker(QDialog):
@@ -764,15 +1622,26 @@ class Window(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Claude Bridge · 中文指令直达 Ubuntu")
+        self.setWindowTitle(WINDOW_TITLE)
         self.setWindowIcon(icon())
         self.resize(1420, 940)
         self.setMinimumSize(1080, 540)
         self.config = load_config()
+        global PALETTE, PACK, CARD_ALPHA
+        PACK, PALETTE, background, opacity = resolve_look(self.config)
+        CARD_ALPHA = round(255 * opacity / 100)
+        self.setWindowIcon(icon())
+        self.tinted = []
         self.connection_configured = (DATA_DIR / "config.json").is_file()
         self.busy = False
         self.jobs = []
         self.draft_source = None
+        self.drafts = DraftStore(DATA_DIR, references=lambda: history_references(DATA_DIR))
+        self.draft_id = new_draft_id()
+        self.draft_actions = []
+        self.draft_empty_action = None
+        self.draft_menu_signature = None
+        self.draft_icon, self.sent_icon = line_icon("file-text"), line_icon("send")
         self.last_fingerprint = None
         self.pending_deliveries = {}
         self.resolved_deliveries = set()
@@ -798,6 +1667,9 @@ class Window(QMainWindow):
         self.capture_pending = False
         self.reply_context = ""
         self.reply_turn_id = ""
+        # The last reply the user was told about, and whether one is still waiting to be seen.
+        self.reply_announced = None
+        self.reply_unseen = False
         self.pending_reply_context = ""
         self.current_target_title = ""
         self.current_target_host = ""
@@ -807,6 +1679,11 @@ class Window(QMainWindow):
         self.reply_stream = IncrementalReply()
         self.reply_failures = {}
         self.attachments = []
+        self.voice_state = "idle"
+        self.voice_recorder = None
+        self.voice_job = None
+        self.voice_cancel = threading.Event()
+        self.voice_waiting = []
         self.cancel_transfer = threading.Event()
         self.transfer_lock = threading.Lock()
         self.transfer_stage = "idle"
@@ -815,23 +1692,39 @@ class Window(QMainWindow):
         self.settings_menu = self.menuBar().addMenu("设置")
         self.settings_actions = {}
         for section, title in [("api", "API / Codex 连接"), ("ssh", "Ubuntu / SSH"),
-                               ("devices", "手机 / iPad 配对")]:
+                               ("devices", "手机 / iPad 配对"), ("voice", "语音输入"), ("appearance", "外观 / 主题"),
+                               ("sound", "提示音")]:
             action = self.settings_menu.addAction(title)
+            glyph = {"api": "connection", "ssh": "terminal", "devices": "phone", "voice": "mic", "appearance": "contrast",
+                     "sound": "bell"}[section]
+            action.setIcon(line_icon(glyph))
+            action.setProperty("glyph", glyph)
             action.triggered.connect(lambda checked=False, section=section: self.settings(section))
             self.settings_actions[section] = action
+        self.settings_menu.addSeparator()
+        self.dark_action = self.settings_menu.addAction("深色模式")
+        self.dark_action.setCheckable(True)
+        self.dark_action.setChecked(PALETTE["mode"] == "dark")
+        self.dark_action.triggered.connect(self.toggle_dark_mode)
         self.connection_menu = self.menuBar().addMenu("翻译连接")
         self.connection_status_action = self.connection_menu.addAction("")
         self.connection_status_action.setEnabled(False)
+        self.connection_status_action.setIcon(line_icon("info"))
+        self.connection_status_action.setProperty("glyph", "info")
         self.connection_menu.addSeparator()
         self.connection_group = QActionGroup(self)
         self.connection_group.setExclusive(True)
         self.connection_actions = {}
         self.connection_separator = self.connection_menu.addSeparator()
         self.manage_connections_action = self.connection_menu.addAction("管理 API / Codex 连接…")
+        self.manage_connections_action.setIcon(line_icon("sliders"))
+        self.manage_connections_action.setProperty("glyph", "sliders")
         self.manage_connections_action.triggered.connect(lambda: self.settings("api"))
         self.ubuntu_menu = self.menuBar().addMenu("Ubuntu 客户端")
         self.target_action = self.ubuntu_menu.addAction("")
         self.target_action.setEnabled(False)
+        self.target_action.setIcon(line_icon("info"))
+        self.target_action.setProperty("glyph", "info")
         self.ubuntu_menu.addSeparator()
         self.ubuntu_actions = {}
         for key, text, callback in [("match", "匹配当前对话", self.match_current),
@@ -840,42 +1733,75 @@ class Window(QMainWindow):
                                     ("projects", "切换项目…", self.pick_project),
                                     ("settings", "Ubuntu / SSH 设置…", lambda: self.settings("ssh"))]:
             action = self.ubuntu_menu.addAction(text)
+            action.setIcon(line_icon({"match": "target", "setup": "wrench", "probe": "pulse", "start": "window",
+                                      "new": "chat-plus", "projects": "folder", "settings": "sliders"}[key]))
+            action.setProperty("glyph", {"match": "target", "setup": "wrench", "probe": "pulse", "start": "window",
+                                      "new": "chat-plus", "projects": "folder", "settings": "sliders"}[key])
             action.triggered.connect(callback)
             self.ubuntu_actions[key] = action
         self.utilities_menu = self.menuBar().addMenu("小工具")
         self.desktop_web_action = self.utilities_menu.addAction("Ubuntu 远程桌面…")
         self.desktop_web_action.setToolTip("在独立网页查看和触控 Ubuntu 当前桌面；浏览器需先登记设备。")
-        self.desktop_web_action.triggered.connect(self.open_desktop_web)
+        self.desktop_web_action.setIcon(line_icon("monitor"))
+        self.desktop_web_action.setProperty("glyph", "monitor")
+        self.desktop_web_action.triggered.connect(lambda: self.open_desktop_web())
+        self.utilities_menu.addSeparator()
+        self.windows_web_action = self.utilities_menu.addAction("Windows 远程桌面…")
+        self.windows_web_action.setToolTip("在独立网页查看和触控远程 Windows 主机的当前桌面；浏览器需先登记设备。")
+        self.windows_web_action.setIcon(line_icon("monitor-panes"))
+        self.windows_web_action.setProperty("glyph", "monitor-panes")
+        self.windows_web_action.triggered.connect(lambda: self.open_desktop_web("windows"))
+        self.windows_setup_action = self.utilities_menu.addAction("配置 Windows 主机")
+        self.windows_setup_action.setToolTip("通过 SSH 在远程 Windows 主机安装或更新桌面助手。")
+        self.windows_setup_action.setIcon(line_icon("wrench"))
+        self.windows_setup_action.setProperty("glyph", "wrench")
+        self.windows_setup_action.triggered.connect(self.setup_windows_host)
+        self.windows_probe_action = self.utilities_menu.addAction("测试 Windows 连接")
+        self.windows_probe_action.setIcon(line_icon("pulse"))
+        self.windows_probe_action.setProperty("glyph", "pulse")
+        self.windows_probe_action.triggered.connect(self.probe_windows_host)
+        self.draft_menu = self.menuBar().addMenu("草稿")
+        self.new_draft_action = self.draft_menu.addAction("新建草稿")
+        self.new_draft_action.setToolTip("保留当前草稿，开始一份空白草稿。本机最多保留最近 10 份草稿。")
+        self.new_draft_action.setIcon(line_icon("file-plus"))
+        self.new_draft_action.setProperty("glyph", "file-plus")
+        self.new_draft_action.triggered.connect(self.new_draft)
+        self.draft_menu.addSeparator()
         self.history_menu = self.menuBar().addMenu("发送记录")
         self.history_action = self.history_menu.addAction("查看发送记录…")
+        self.history_action.setIcon(line_icon("history"))
+        self.history_action.setProperty("glyph", "history")
         self.history_action.triggered.connect(self.show_history_dialog)
         self.history_menu.addSeparator()
         self.history_menu.aboutToShow.connect(self.load_history)
-        root = QWidget()
+        root = self.backdrop = Backdrop()
         self.setCentralWidget(root)
+        use_theme(PALETTE)
+        self.backdrop.set_image(background)
+        # The state pill sits at the right end of the menu bar, so the whole window is left for the work areas.
+        self.badge = StatusBadge()
+        self.badge.setObjectName("badge")
+        self.badge.setText("准备就绪")
+        self.badge.setAccessibleName("当前状态")
+        self.badge_corner = QWidget(self.menuBar())
+        corner_layout = QHBoxLayout(self.badge_corner)
+        corner_layout.setContentsMargins(0, 2, 12, 2)
+        corner_layout.addWidget(self.badge)
+        self.menuBar().setCornerWidget(self.badge_corner, Qt.Corner.TopRightCorner)
         content = QVBoxLayout(root)
-        content.setContentsMargins(28, 27, 28, 18)
-        content.setSpacing(16)
-        header = QHBoxLayout()
-        title_area = QVBoxLayout()
-        title_area.addWidget(label("把想法交给 Claude", "brand"))
-        title_area.addWidget(label("中文指令 → 英文翻译 → Ubuntu Claude 桌面客户端", "subtitle"))
-        header.addLayout(title_area)
-        header.addStretch()
-        self.badge = label("准备就绪", "badge")
-        header.addWidget(self.badge)
-        content.addLayout(header)
+        content.setContentsMargins(14, 8, 14, 6)
         self.body_splitter = QSplitter(Qt.Orientation.Vertical)
         self.body_splitter.setObjectName("conversationSplitter")
-        self.body_splitter.setHandleWidth(12)
-        compose_area = QWidget()
+        self.body_splitter.setHandleWidth(8)
+        inset = Card.EDGE + 16
+        compose_area = Card()
         compose = QVBoxLayout(compose_area)
-        compose.setContentsMargins(0, 0, 0, 0)
+        compose.setContentsMargins(inset, inset - 4, inset, inset - 4)
         compose.setSpacing(10)
         self.body_splitter.addWidget(compose_area)
-        reply_area = QWidget()
+        reply_area = Card()
         reply = QVBoxLayout(reply_area)
-        reply.setContentsMargins(0, 0, 0, 0)
+        reply.setContentsMargins(inset, inset - 6, inset, inset - 2)
         reply.setSpacing(8)
         self.body_splitter.addWidget(reply_area)
         self.body_splitter.setCollapsible(0, True)
@@ -894,17 +1820,31 @@ class Window(QMainWindow):
             editor_header.addStretch()
             if not english:
                 self.attach_button = QToolButton()
-                self.attach_button.setIcon(attachment_icon())
-                self.attach_button.setToolTip("载入附件，也可直接拖入图片、视频或文件")
+                self.attach_button.setIcon(line_icon("paperclip"))
+                self.attach_button.setProperty("glyph", "paperclip")
+                self.attach_button.setToolTip("载入附件。也可直接拖入图片、视频或文件，或按 Ctrl+V 粘贴截图；视频以抽帧预览和元数据载入 Claude。")
                 self.attach_button.setAccessibleName("载入附件")
                 self.attach_button.setFixedSize(30, 28)
                 self.attach_button.setAutoRaise(True)
                 self.attach_button.clicked.connect(self.choose_attachments)
+                self.voice_button = QToolButton()
+                self.voice_button.setText("语音")
+                self.voice_button.setIcon(line_icon("mic"))
+                self.voice_button.setProperty("glyph", "mic")
+                self.voice_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+                self.voice_button.setToolTip("语音输入：点击开始录音，再点一次结束。在本机离线识别，文字追加到中文指令末尾。")
+                self.voice_button.setAccessibleName("语音输入")
+                self.voice_button.setAutoRaise(True)
+                self.voice_button.clicked.connect(self.toggle_voice)
+                editor_header.addWidget(self.voice_button)
                 editor_header.addWidget(self.attach_button)
                 self.controls.append(self.attach_button)
             else:
                 self.copy_english_button = QToolButton()
                 self.copy_english_button.setText("复制")
+                self.copy_english_button.setIcon(line_icon("copy"))
+                self.copy_english_button.setProperty("glyph", "copy")
+                self.copy_english_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
                 self.copy_english_button.setToolTip("复制当前完整英文稿")
                 self.copy_english_button.setAccessibleName("复制英文稿")
                 self.copy_english_button.setAutoRaise(True)
@@ -929,22 +1869,28 @@ class Window(QMainWindow):
         editors.setHandleWidth(18)
         editors.setMinimumHeight(110)
         compose.addWidget(editors, 1)
-        self.note = label("可先检查英文稿，也可一键翻译并发送。代码块与内联代码会原样保留。", "muted", True)
-        compose.addWidget(self.note)
+        # One line beside the buttons instead of a row of its own; the full text is in its tooltip.
+        self.note = HintLabel()
+        self.note.setObjectName("muted")
+        self.note.setText("可先检查英文稿，也可一键翻译并发送。代码块与内联代码会原样保留。")
         self.media_previews = QCheckBox("生成图片 / 视频预览")
         self.media_previews.setChecked(True)
         self.media_previews.setVisible(False)
         self.attachment_list = QListWidget()
-        self.attachment_list.setStyleSheet("QListWidget::item { padding: 0; border-bottom: 1px solid #CDDAE8; }")
+        self.attachment_list.setObjectName("attachments")
         self.attachment_list.setMaximumHeight(70)
         self.attachment_list.setMinimumHeight(42)
         self.attachment_list.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self.attachment_list.setVisible(False)
         compose.addWidget(self.attachment_list)
-        self.attachment_hint = label("拖入图片、视频或文件，Ctrl+V 粘贴截图。视频以抽帧预览和元数据载入 Claude。", "muted", True)
+        # Shown only while there are attachments; how to add them is in the paperclip's tooltip.
+        self.attachment_hint = HintLabel(hide_when_empty=True)
+        self.attachment_hint.setObjectName("muted")
         compose.addWidget(self.attachment_hint)
         transfer_bar = QHBoxLayout()
-        self.upload_status = label("", "muted", True)
+        self.upload_status = HintLabel(hide_when_empty=True)
+        self.upload_status.setObjectName("muted")
+        self.upload_status.setWordWrap(True)
         transfer_bar.addWidget(self.upload_status, 1)
         self.cancel_upload_button = button("停止上传", self.stop_upload)
         self.cancel_upload_button.setEnabled(False)
@@ -952,14 +1898,20 @@ class Window(QMainWindow):
         transfer_bar.addWidget(self.cancel_upload_button)
         compose.addLayout(transfer_bar)
         actions = QHBoxLayout()
-        self.translate_button = button("仅翻译", lambda: self.translate(False))
-        self.send_button = button("发送英文稿", self.send)
+        self.translate_button = button("仅翻译", lambda: self.translate(False), glyph="translate")
+        self.send_button = button("发送英文稿", self.send, glyph="send")
         self.send_button.setEnabled(False)
-        self.both_button = button("翻译并发送", lambda: self.translate(True), True)
+        self.both_button = button("翻译并发送", lambda: self.translate(True), True, glyph="send")
+        # What each action is in a glass-style theme: a white pill, the second colour, the accent.
+        self.translate_button.setProperty("glass", "plain")
+        self.send_button.setProperty("glass", "secondary")
+        self.translate_button.setToolTip("只翻译，先检查英文稿（Ctrl+T）")
+        self.send_button.setToolTip("发送当前显示的英文稿")
+        self.both_button.setToolTip("翻译后直接发送（Ctrl+Enter）")
         for b in [self.translate_button, self.send_button, self.both_button]:
             actions.addWidget(b)
             self.controls.append(b)
-        actions.addStretch()
+        actions.addWidget(self.note, 1)
         self.enter = QCheckBox("载入后自动发送")
         self.enter.setChecked(self.config.get("auto_enter", True))
         self.enter.toggled.connect(self.enter_changed)
@@ -968,6 +1920,9 @@ class Window(QMainWindow):
         terminal_header = QHBoxLayout()
         self.reply_heading = label("Claude 回复", "section")
         terminal_header.addWidget(self.reply_heading)
+        self.reply_new = label("有新回复", "newReply")
+        self.reply_new.setVisible(False)
+        terminal_header.addWidget(self.reply_new, 0, Qt.AlignmentFlag.AlignVCenter)
         self.reply_translation_status = label("", "muted")
         self.reply_translation_status.setWordWrap(True)
         terminal_header.addWidget(self.reply_translation_status, 1)
@@ -978,9 +1933,14 @@ class Window(QMainWindow):
         self.reply_translate.setToolTip("激活后随回复分段译成中文；关闭显示原文。只翻译新增完整段落或句子，代码和链接保留原样。")
         self.reply_translate.toggled.connect(self.reply_translation_toggled)
         terminal_header.addWidget(self.reply_translate)
+        self.reply_sound = QCheckBox("提示音")
+        self.reply_sound.setChecked(bool(self.config.get("reply_sound", True)))
+        self.reply_sound.setToolTip("换声音、导入自己的提示音和调音量在「设置 → 提示音」。自动刷新读到新的回复、或 Claude 等待你选择时响一声；窗口不在前台时任务栏图标同时变为黄色。")
+        self.reply_sound.toggled.connect(self.reply_sound_toggled)
+        terminal_header.addWidget(self.reply_sound)
         self.auto_refresh = QCheckBox("自动刷新")
         terminal_header.addWidget(self.auto_refresh)
-        self.refresh_button = button("刷新", self.refresh)
+        self.refresh_button = button("刷新", self.refresh, glyph="refresh")
         terminal_header.addWidget(self.refresh_button)
         reply.addLayout(terminal_header)
         self.terminal = QPlainTextEdit()
@@ -990,9 +1950,14 @@ class Window(QMainWindow):
         self.terminal.setMinimumHeight(50)
         reply.addWidget(self.terminal, 1)
         self.controls += [self.refresh_button, self.enter, self.attachment_list]
-        self.statusBar().showMessage("Ctrl+Enter 翻译并发送    |    Ctrl+T 仅翻译")
+        self.statusBar().setSizeGripEnabled(False)
+        self.glass_buttons = GlassButtons(self)
+        self.tint_icons()
+        self.apply_glass()
         self.shortcut_send = QShortcut(QKeySequence("Ctrl+Return"), self, activated=lambda: self.translate(True) if not self.busy else None)
         self.shortcut_translate = QShortcut(QKeySequence("Ctrl+T"), self, activated=lambda: self.translate(False) if not self.busy else None)
+        self.voice_timer = QTimer(self)
+        self.voice_timer.timeout.connect(self.show_voice_progress)
         self.timer = QTimer(self)
         self.timer.timeout.connect(lambda: self.refresh(quiet=True) if self.auto_refresh.isChecked() and not self.busy else None)
         self.timer.start(5000)
@@ -1024,6 +1989,76 @@ class Window(QMainWindow):
         if self.reply_translate.isChecked():
             self.auto_refresh.setChecked(True)
             QTimer.singleShot(0, lambda: self.refresh(quiet=True) if self.reply_translate.isChecked() and not self.busy else None)
+
+    def toggle_dark_mode(self, checked):
+        # The quick switch belongs to the basic theme: a theme pack brings its own mode, so it is put aside.
+        saved = theme.settings(self.config.get("theme"))
+        self.config["theme"] = {**saved, "mode": "dark" if checked else "light", "pack": ""}
+        save_config(self.config)
+        self.apply_theme()
+        if saved["pack"]:
+            self.statusBar().showMessage("已改用基础主题。主题包可在「设置 → 外观 / 主题」里重新选择。")
+
+    def apply_theme(self):
+        """Repaint the whole interface in the saved theme: stylesheet, cards and every tinted icon."""
+        global PALETTE, PACK, CARD_ALPHA
+        PACK, PALETTE, background, opacity = resolve_look(self.config)
+        CARD_ALPHA = round(255 * opacity / 100)
+        use_theme(PALETTE)
+        self.backdrop.set_image(background)
+        if not self.reply_unseen:
+            self.setWindowIcon(icon())
+        with QSignalBlocker(self.reply_sound):
+            self.reply_sound.setChecked(bool(self.config.get("reply_sound", True)))
+        self.dark_action.setChecked(PALETTE["mode"] == "dark")
+        self.tint_icons()
+        self.draft_icon, self.sent_icon = line_icon("file-text"), line_icon("send")
+        for action in self.draft_actions:
+            action.setIcon(self.draft_icon)
+        for action in self.history_actions:
+            action.setIcon(self.sent_icon)
+        for card in self.findChildren(Card):
+            card.update()
+        self.apply_glass()
+
+    def tint_icons(self):
+        """Every button and menu icon in the colour that suits what it sits on."""
+        glass = PALETTE.get("style") == "glass"
+        for target in self.findChildren(QPushButton) + self.findChildren(QToolButton) + self.menuBar().findChildren(QAction):
+            glyph = target.property("glyph")
+            if glyph:
+                target.setIcon(line_icon(glyph, PALETTE["on_accent"] if target.objectName() == "primary" else
+                                         PALETTE["on_second"] if glass and target.property("glass") == "secondary" else
+                                         PALETTE["text"] if glass and not isinstance(target, QAction) else None))
+
+    def apply_glass(self):
+        """What a stylesheet cannot do for the glass style: room around the slabs and shadows under the pills."""
+        glass = PALETTE.get("style") == "glass"
+        self.backdrop.layout().setContentsMargins(*((24, 14, 38, 32) if glass else (14, 8, 14, 6)))
+        # The paperclip becomes a round glass button.
+        self.attach_button.setFixedSize(*((32, 32) if glass else (30, 28)))
+        self.attach_button.setProperty("glass", "round" if glass else None)
+        self.attach_button.style().unpolish(self.attach_button)
+        self.attach_button.style().polish(self.attach_button)
+        for card in self.findChildren(Card):
+            # Room under the last row of each pane for the shadows of the buttons floating there.
+            if card.layout() is not None:
+                if card.property("baseBottom") is None:
+                    card.setProperty("baseBottom", card.layout().contentsMargins().bottom())
+                margins = card.layout().contentsMargins()
+                margins.setBottom(int(card.property("baseBottom")) + (14 if glass else 0))
+                card.layout().setContentsMargins(margins)
+        for control in self.backdrop.findChildren(QPushButton) + self.backdrop.findChildren(QToolButton):
+            if isinstance(control.parent(), QListWidget) or isinstance(control.parent().parent(), QListWidget):
+                continue
+            # In a glass theme the buttons are drawn as see-through glass and their pane draws their shadows.
+            if glass and not control.property("glassPaint"):
+                control.installEventFilter(self.glass_buttons)
+            elif not glass and control.property("glassPaint"):
+                control.removeEventFilter(self.glass_buttons)
+            control.setProperty("glassPaint", glass)
+            control.update()
+        self.backdrop.update()
 
     def save_layout(self):
         self.config["pane_sizes"] = self.body_splitter.sizes()
@@ -1123,48 +2158,223 @@ class Window(QMainWindow):
             item.setSizeHint(row.sizeHint())
             self.attachment_list.setItemWidget(item, row)
         self.attachment_list.setVisible(bool(self.attachments))
-        self.attachment_hint.setText(f"{len(self.attachments)} 个附件 · {total/1024/1024:.2f} MB · 视频以抽帧预览载入，原件保存在 Ubuntu。" if self.attachments else
-                                     "拖入图片、视频或文件，Ctrl+V 粘贴截图。视频以抽帧预览和元数据载入 Claude。")
+        self.attachment_hint.setText(f"{len(self.attachments)} 个附件 · {total/1024/1024:.2f} MB" if self.attachments else "")
         if hasattr(self, "draft_timer"):
             self.draft_timer.start(500)
         self.refresh_draft_state()
 
+    def draft_snapshot(self):
+        return {"source": self.source.toPlainText(), "english": self.english.toPlainText(),
+                "draft_source": self.draft_source, "attachments": list(self.attachments)}
+
     def save_draft(self):
+        """Keep the current draft among the latest ten; older ones leave recovery storage."""
         try:
-            atomic_json(DATA_DIR / "draft.json", {"source": self.source.toPlainText(), "english": self.english.toPlainText(),
-                "draft_source": self.draft_source, "attachments": self.attachments})
+            self.drafts.save(self.draft_id, self.draft_snapshot())
         except OSError:
             self.statusBar().showMessage("本机草稿保存失败，请检查数据目录。")
+        self.populate_draft_menu()
 
     def restore_draft(self):
         try:
-            path = DATA_DIR / "draft.json"
-            if not path.exists():
-                return
-            draft = json.loads(path.read_text(encoding="utf-8"))
-            self.source.setPlainText(draft.get("source", ""))
-            self.english.setPlainText(draft.get("english", ""))
-            self.draft_source = draft.get("draft_source")
-            self.attachments = [p for p in draft.get("attachments", []) if isinstance(p, str)]
-            self.refresh_attachment_list()
-            if self.english.toPlainText().strip() and self.draft_source != self.source.toPlainText():
-                self.source_changed()
-            else:
-                self.note.setText("已恢复上次草稿。可继续编辑，或直接发送已有英文稿。" if self.english.toPlainText().strip() else
-                                  "已恢复上次中文草稿。可先翻译检查英文稿，或一键翻译并发送。")
-        except (OSError, ValueError, TypeError):
+            drafts = self.drafts.open()
+        except OSError:
+            self.statusBar().showMessage("本机草稿无法读取，请检查数据目录。")
+            return
+        if self.drafts.legacy_error:
             self.statusBar().showMessage("本机草稿无法恢复，原文件已保留。")
+        if drafts:
+            self.show_draft(drafts[0])
+        self.populate_draft_menu()
 
-    def clear_submitted_draft(self):
+    def show_draft(self, record):
+        self.draft_id = record["id"]
+        self.source.setPlainText(record["source"])
+        self.english.setPlainText(record["english"])
+        self.draft_source = record["draft_source"]
+        self.attachments = list(record["attachments"])
+        self.refresh_attachment_list()
+        if self.english.toPlainText().strip() and self.draft_source != self.source.toPlainText():
+            self.source_changed()
+        else:
+            self.note.setText("已恢复上次草稿。可继续编辑，或直接发送已有英文稿。" if self.english.toPlainText().strip() else
+                              "已恢复上次中文草稿。可先翻译检查英文稿，或一键翻译并发送。")
+
+    def keep_current_draft(self):
+        """Flush pending edits so the current draft stays recoverable before the editor changes."""
+        self.draft_timer.stop()
+        self.save_draft()
+
+    def reset_editor(self):
         with QSignalBlocker(self.source), QSignalBlocker(self.english):
             self.source.clear()
             self.english.clear()
         self.draft_source = None
         self.attachments = []
+        self.draft_id = new_draft_id()
         self.refresh_attachment_list()
         self.draft_timer.stop()
-        self.save_draft()
+        self.populate_draft_menu()
         self.source.setFocus()
+
+    def new_draft(self):
+        if self.busy:
+            return
+        self.keep_current_draft()
+        self.reset_editor()
+        self.statusBar().showMessage("已开始新草稿，之前的草稿可在「草稿」菜单恢复。")
+
+    def open_draft(self, draft_id):
+        if self.busy or draft_id == self.draft_id:
+            return
+        self.keep_current_draft()
+        record = self.drafts.get(draft_id)
+        if record is None:
+            self.populate_draft_menu()
+            self.statusBar().showMessage("这份草稿已不在最近 10 份之内。")
+            return
+        self.show_draft(record)
+        self.populate_draft_menu()
+        self.source.setFocus()
+
+    def draft_caption(self, record):
+        try:
+            when = datetime.fromisoformat(record["saved_at"]).astimezone().strftime("%m-%d %H:%M")
+        except ValueError:
+            when = ""
+        snippet = (record["source"] or record["english"]).strip().replace("\n", " ")[:24] or "（仅附件）"
+        if record["attachments"]:
+            snippet += f"  [附件 {len(record['attachments'])}]"
+        return f"{when}  {snippet}" + ("（当前）" if record["id"] == self.draft_id else "")
+
+    def populate_draft_menu(self):
+        drafts = self.drafts.drafts()
+        signature = (self.draft_id, [(record["id"], record["order"]) for record in drafts])
+        if signature == self.draft_menu_signature:
+            return
+        self.draft_menu_signature = signature
+        for action in self.draft_actions:
+            self.draft_menu.removeAction(action)
+            action.deleteLater()
+        if self.draft_empty_action is not None:
+            self.draft_menu.removeAction(self.draft_empty_action)
+            self.draft_empty_action.deleteLater()
+            self.draft_empty_action = None
+        self.draft_actions = []
+        for record in drafts:
+            action = self.draft_menu.addAction(self.draft_icon, menu_text(self.draft_caption(record)))
+            action.setData(record["id"])
+            action.triggered.connect(lambda checked=False, draft_id=record["id"]: self.open_draft(draft_id))
+            self.draft_actions.append(action)
+        if not drafts:
+            self.draft_empty_action = self.draft_menu.addAction("暂无已保存草稿")
+            self.draft_empty_action.setEnabled(False)
+        self.update_menu_state()
+
+    def clear_submitted_draft(self):
+        # A submitted message is a send record now, not a draft to recover.
+        self.drafts.discard(self.draft_id)
+        self.reset_editor()
+
+    def forget_submitted_drafts(self, record):
+        """A set-aside copy of a message that was confirmed submitted must not invite a second send."""
+        paths = record.get("delivery", {}).get("local_paths", [])
+        for draft in self.drafts.drafts():
+            if (draft["id"] != self.draft_id and draft["source"] == record["source"]
+                    and draft["english"] == record["english"] and draft["attachments"] == paths):
+                self.drafts.discard(draft["id"])
+        self.populate_draft_menu()
+
+    # Voice input ---------------------------------------------------------------
+
+    def set_voice_state(self, state, message=""):
+        self.voice_state = state
+        self.voice_button.setText({"recording": "停止", "transcribing": "取消"}.get(state, "语音"))
+        if state == "recording":
+            self.voice_timer.start(500)
+        else:
+            self.voice_timer.stop()
+        if message:
+            self.statusBar().showMessage(message)
+
+    def show_voice_progress(self):
+        if self.voice_state == "recording" and self.voice_recorder is not None:
+            seconds = int(self.voice_recorder.seconds())
+            self.statusBar().showMessage(f"正在录音 {seconds // 60}:{seconds % 60:02d} · 再点一次「停止」结束，最长 {voice.MAX_SECONDS // 60} 分钟")
+
+    def toggle_voice(self):
+        if self.closing:
+            return
+        if self.voice_state == "recording":
+            self.finish_recording()
+        elif self.voice_state == "transcribing":
+            self.voice_cancel.set()
+            self.statusBar().showMessage("正在取消语音识别…")
+        else:
+            self.start_recording()
+
+    def start_recording(self):
+        try:
+            voice.require(self.config.get("voice"))
+        except BridgeError as exc:
+            QMessageBox.information(self, "语音输入尚未配置", str(exc))
+            self.settings("voice")
+            return
+        try:
+            recorder = VoiceRecorder(self)
+            recorder.full.connect(self.finish_recording)
+            recorder.start()
+        except BridgeError as exc:
+            QMessageBox.warning(self, "无法录音", str(exc))
+            return
+        self.voice_recorder = recorder
+        self.set_voice_state("recording", "正在录音，再点一次「停止」结束。")
+
+    def finish_recording(self):
+        if self.voice_state != "recording" or self.voice_recorder is None:
+            return
+        recorder, self.voice_recorder = self.voice_recorder, None
+        raw, rate, channels, kind = recorder.stop()
+        recorder.deleteLater()
+        settings = dict(self.config.get("voice", {}))
+        self.voice_cancel.clear()
+        job = Job(lambda: voice.transcribe(voice.pcm_to_wav(raw, rate, channels, kind), settings, cancel=self.voice_cancel))
+        self.voice_job = job
+        self.set_voice_state("transcribing", "正在本机识别语音，可继续编辑…")
+
+        def done(text):
+            self.voice_job = None
+            if self.closing:
+                return
+            self.set_voice_state("idle")
+            self.insert_voice_text(text)
+
+        def failed(error):
+            self.voice_job = None
+            if self.closing:
+                return
+            self.set_voice_state("idle", "已取消语音识别。" if self.voice_cancel.is_set() else error)
+
+        job.signals.done.connect(done)
+        job.signals.failed.connect(failed)
+        QThreadPool.globalInstance().start(job)
+
+    def insert_voice_text(self, text):
+        if self.busy:
+            # Never change a draft that is being translated or sent.
+            self.voice_waiting.append(text)
+            self.statusBar().showMessage("语音已识别，将在当前操作完成后加入中文指令。")
+            return
+        existing = self.source.toPlainText()
+        cursor = self.source.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        cursor.insertText(voice.append_text(existing, text)[len(existing):])
+        self.source.setTextCursor(cursor)
+        self.statusBar().showMessage("语音文字已加入中文指令，请检查后翻译。")
+
+    def flush_voice_text(self):
+        while self.voice_waiting and not self.busy and not self.closing:
+            self.insert_voice_text(self.voice_waiting.pop(0))
 
     def show_transfer_progress(self, message):
         self.upload_status.setText(message[:110])
@@ -1288,10 +2498,13 @@ class Window(QMainWindow):
             self.transfer_stage = "idle"
             self.send_button.setEnabled(bool(self.english.toPlainText().strip())
                                         and self.draft_source == self.source.toPlainText())
+            if self.voice_waiting:
+                QTimer.singleShot(0, self.flush_voice_text)
 
     def update_menu_state(self):
         actions = [*self.settings_actions.values(), *self.connection_actions.values(),
-                   self.manage_connections_action, *self.ubuntu_actions.values(), *self.history_actions]
+                   self.manage_connections_action, *self.ubuntu_actions.values(), *self.history_actions,
+                   self.new_draft_action, *self.draft_actions]
         if self.history_action is not None:
             actions.append(self.history_action)
         for action in actions:
@@ -1314,6 +2527,7 @@ class Window(QMainWindow):
             self.jobs.remove(job)
             self.statusBar().clearMessage()
             done(result)
+            self.show_helper_notice()
             self.flush_pending_capture()
         def failure(error):
             self.set_busy(False, "操作未完成")
@@ -1321,21 +2535,77 @@ class Window(QMainWindow):
             if failed:
                 failed(error)
             self.statusBar().showMessage(error)
-            if not quiet:
+            if not quiet and getattr(job, "hint", "") == "session_setup":
+                self.offer_session_setup(error)
+            elif not quiet:
                 QMessageBox.warning(self, "操作未完成", error)
             self.flush_pending_capture()
         job.signals.done.connect(success)
         job.signals.failed.connect(failure)
         QThreadPool.globalInstance().start(job)
 
-    def open_desktop_web(self):
+    def show_helper_notice(self):
+        """Say once when the Ubuntu helper was brought to this program's revision during a request."""
+        notice = take_helper_notice(self.config["ssh"].get("host", ""))
+        if notice:
+            current = self.statusBar().currentMessage()
+            self.statusBar().showMessage(notice + ("　" + current if current else ""))
+
+    def windows_host_ready(self):
+        if self.config.get("windows", {}).get("host", "").strip():
+            return True
+        QMessageBox.information(self, "尚未配置 Windows 主机", "请先在「设置 → Ubuntu / SSH」填写 Windows 主机的 SSH 别名并保存。")
+        return False
+
+    def ask_session_setup(self, error):
+        """The message could not be delivered because Ubuntu has no session to receive it: offer the two ways out."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("消息尚未送达")
+        box.setText(error)
+        box.setInformativeText("没有发送任何内容，草稿和附件都已保留。可以进入一个已有的项目会话，"
+                               "或打开 Ubuntu 桌面完成选择，然后再点发送。")
+        projects = box.addButton("选择项目会话…", QMessageBox.ButtonRole.ActionRole)
+        desktop_page = box.addButton("打开 Ubuntu 桌面", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("知道了", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(projects)
+        box.exec()
+        return "projects" if box.clickedButton() is projects else "desktop" if box.clickedButton() is desktop_page else ""
+
+    def offer_session_setup(self, error):
+        choice = self.ask_session_setup(error)
+        if choice == "projects":
+            self.pick_project()
+        elif choice == "desktop":
+            self.open_desktop_web()
+
+    def open_desktop_web(self, target="ubuntu"):
+        if target == "windows" and not self.windows_host_ready():
+            return
         try:
-            url = pairing_url(DATA_DIR).rstrip("/") + "/desktop"
+            url = pairing_url(DATA_DIR).rstrip("/") + ("/desktop?target=windows" if target == "windows" else "/desktop")
         except BridgeError as exc:
             QMessageBox.information(self, "请先配置手机入口", str(exc))
             return
         if not QDesktopServices.openUrl(QUrl(url)):
-            self.statusBar().showMessage("浏览器未能打开，请从手机入口的菜单进入 Ubuntu 远程桌面。")
+            self.statusBar().showMessage(f"浏览器未能打开，请从手机入口的菜单进入 {'Windows' if target == 'windows' else 'Ubuntu'} 远程桌面。")
+
+    def setup_windows_host(self):
+        if self.busy or not self.windows_host_ready():
+            return
+        host = dict(self.config["windows"])
+        self.job("正在配置 Windows 主机…", lambda: WindowsHost(host).install(),
+                 lambda result: self.statusBar().showMessage("Windows 主机的桌面助手已安装。可打开「小工具 → Windows 远程桌面…」。"))
+
+    def probe_windows_host(self):
+        if self.busy or not self.windows_host_ready():
+            return
+        host = dict(self.config["windows"])
+
+        def done(result):
+            state = "已登录桌面，可以查看" if result.get("interactive") else "已连接；请先在那台电脑登录并解锁桌面"
+            self.statusBar().showMessage(f"Windows 主机已连接 · {result.get('computer', host['host'])} · {state}")
+        self.job("正在测试 Windows 连接…", lambda: WindowsHost(host).probe(), done)
 
     def settings(self, section="api"):
         if self.busy:
@@ -1345,6 +2615,7 @@ class Window(QMainWindow):
         dialog.resize(min(760, available.width() - 60), min(815, available.height() - 65))
         if dialog.exec():
             self.config = dialog.config
+            self.apply_theme()
             self.connection_configured = True
             self.update_summary()
             self.reply_failures.clear()
@@ -1505,9 +2776,17 @@ class Window(QMainWindow):
         self.cancel_transfer.clear()
         self.transfer_stage = "upload" if paths else "idle"
         receipts = []
+        bundles = []
         delivery_started = False
         delivery = {}
         draft_fingerprint = None
+        def deliver():
+            try:
+                return work()
+            finally:
+                # Generated previews are only needed for this upload; Ubuntu keeps its own verified copies.
+                for bundle in bundles:
+                    discard_bundle(bundle)
         def work():
             nonlocal delivery_started, draft_fingerprint
             bundle = None
@@ -1522,6 +2801,7 @@ class Window(QMainWindow):
                 raise BridgeError("Claude 正在运行，可追加文字指令；附件请在 Ubuntu 添加，或等任务空闲后发送。")
             if paths:
                 bundle = build_bundle(paths, previews, self.cancel_transfer, self.transfer_progress.emit)
+                bundles.append(bundle)
                 receipts.extend({"name": f["name"], "local_path": f["path"], "kind": f["kind"], "size": f["size"], "sha256": f["sha256"]} for f in bundle["originals"])
             fingerprint = send_fingerprint(english, target, receipts)
             draft_fingerprint = fingerprint
@@ -1576,7 +2856,7 @@ class Window(QMainWindow):
             self.upload_status.setText(error + ("；本机发送记录写入失败。" if not written else ""))
             self.load_history()
         self.note.setText("正在发送当前草稿，等待 Ubuntu 确认。")
-        self.job("正在准备附件…" if paths else "正在发送…", work, done, failed)
+        self.job("正在准备附件…" if paths else "正在发送…", deliver, done, failed)
         self.cancel_upload_button.setEnabled(bool(paths))
         self.cancel_upload_button.setVisible(bool(paths))
 
@@ -1614,6 +2894,8 @@ class Window(QMainWindow):
         else:
             self.pending_deliveries[rid] = record
         written = self.write_delivery_history(record, state if confirmed else "unconfirmed", error)
+        if state == "submitted":
+            self.forget_submitted_drafts(record)
         unchanged = self.delivery_draft_matches(record)
         has_draft = bool(self.source.toPlainText().strip() or self.english.toPlainText().strip() or self.attachments)
         if not self.busy and not unchanged and has_draft:
@@ -1660,13 +2942,18 @@ class Window(QMainWindow):
 
     def setup_remote(self):
         client = SSH(self.config["ssh"])
-        self.job("正在配置 Ubuntu…", client.install,
-                 lambda r: self.statusBar().showMessage("Ubuntu 桌面连接已配置。请点击“打开 / 显示客户端”。"))
+        def done(result):
+            revision = str(result.get("helper_revision", ""))[:12]
+            self.statusBar().showMessage("Ubuntu 桌面连接已配置" + (f"，助手修订 {revision} 已核对" if revision else "")
+                                         + "。请点击“打开 / 显示客户端”。")
+        self.job("正在配置 Ubuntu…", client.install, done)
 
     def probe(self):
         def done(result):
             mode = "Claude Code" if result.get("mode") == "Code" else "Claude Chat"
-            self.statusBar().showMessage(f"SSH 已连接 · {mode} · {result.get('reason', '客户端已连接')}")
+            helper = ("Ubuntu 助手尚未更新到本程序的修订，请点击“配置 Ubuntu”" if result.get("helper_unverified") is True else
+                      "助手修订 " + str(result.get("helper_revision", ""))[:12] + " 已核对" if result.get("helper_revision") else "")
+            self.statusBar().showMessage(f"SSH 已连接 · {mode} · {result.get('reason', '客户端已连接')}" + (" · " + helper if helper else ""))
         self.job("正在测试 SSH…", lambda: SSH(self.config["ssh"]).action("probe"), done)
 
     def start(self):
@@ -1869,13 +3156,67 @@ class Window(QMainWindow):
         self.reply_question = question if self.reply_awaiting_input and isinstance(question, dict) else {}
         self.reply_generating = bool(result.get("generating", False)) and not self.reply_awaiting_input
         self.reply_read_error = ""
-        self.reply_read_status = "" if self.reply_original or self.reply_awaiting_input else result.get("read_reason") or (
-            "Claude 正在处理当前任务，暂未返回正文…" if self.reply_generating else "当前会话暂未读到 Claude 回复。")
+        # A reply kept from an earlier read of this same turn says so, even though there is text to show.
+        kept = ((result.get("preserved") is True or result.get("provisional") is True)
+                and isinstance(result.get("read_reason"), str) and result["read_reason"])
+        self.reply_read_status = kept or ("" if self.reply_original or self.reply_awaiting_input else result.get("read_reason") or (
+            "Claude 正在处理当前任务，暂未返回正文…" if self.reply_generating else "当前会话暂未读到 Claude 回复。"))
         self.terminal.setPlaceholderText(("Claude 正在等待你选择，具体选项暂未读到。请到 Ubuntu 查看并操作。"
                                          if self.reply_awaiting_input else self.reply_read_status)
                                         or "显示当前任务的回复和新增内容。拖动上方分隔条调整阅读区高度。")
         self.render_reply()
+        self.note_reply_arrival()
         self.maybe_translate_reply()
+
+    def note_reply_arrival(self):
+        """Tell the user once when a refresh brings a finished reply or a question they have not seen."""
+        conversation = (self.config["ssh"]["host"], self.reply_context)
+        settled = not self.reply_generating and bool(self.reply_original or self.reply_awaiting_input)
+        signature = conversation + ((self.reply_turn_id, hashlib.sha256(self.reply_original.encode("utf-8")).hexdigest(),
+                                     self.reply_awaiting_input) if settled else (None,))
+        previous = self.reply_announced
+        self.reply_announced = signature if settled or previous is None or previous[:2] != conversation else previous
+        if previous is None or previous[:2] != conversation:
+            # The first read of a conversation shows what was already there; that is not news.
+            return
+        if settled and signature != previous:
+            self.announce_reply()
+
+    def play_reply_sound(self):
+        return notify.play_chime(fallback=QApplication.beep, sound=self.config.get("sound"), pack=PACK)
+
+    def announce_reply(self):
+        if self.reply_sound.isChecked():
+            self.play_reply_sound()
+        if self.isActiveWindow() and not self.isMinimized():
+            self.statusBar().showMessage("已读到新的回复。")
+            return
+        self.reply_unseen = True
+        self.reply_new.setVisible(True)
+        self.setWindowIcon(icon(alert=True))
+        self.setWindowTitle("● 有新回复 · Claude Bridge")
+        QApplication.alert(self)
+
+    def clear_reply_alert(self):
+        if not self.reply_unseen:
+            return
+        self.reply_unseen = False
+        self.reply_new.setVisible(False)
+        self.setWindowIcon(icon())
+        self.setWindowTitle(WINDOW_TITLE)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.ActivationChange, QEvent.Type.WindowStateChange) \
+                and self.isActiveWindow() and not self.isMinimized():
+            self.clear_reply_alert()
+
+    def reply_sound_toggled(self, checked):
+        self.config["reply_sound"] = checked
+        save_config(self.config)
+        if checked:
+            # Let the user hear at once whether sound reaches their speakers.
+            self.play_reply_sound()
 
     def reply_translation_toggled(self, checked):
         self.config["auto_translate_reply"] = checked
@@ -1985,7 +3326,7 @@ class Window(QMainWindow):
             self.history_empty_action = None
         self.history_actions = []
         for record in self.history[:8]:
-            action = self.history_menu.addAction(menu_text(self.history_caption(record).replace("\n", " · ")))
+            action = self.history_menu.addAction(self.sent_icon, menu_text(self.history_caption(record).replace("\n", " · ")))
             action.setData(record)
             action.triggered.connect(lambda checked=False, record=record: self.restore_history(record))
             self.history_actions.append(action)
@@ -2051,6 +3392,9 @@ class Window(QMainWindow):
     def restore_history(self, r):
         if self.busy:
             return False
+        # The unsent draft stays in the recent list instead of being overwritten.
+        self.keep_current_draft()
+        self.draft_id = new_draft_id()
         self.source.setPlainText(r["source"])
         self.english.setPlainText(r["english"])
         self.draft_source = r["source"]
@@ -2070,6 +3414,12 @@ class Window(QMainWindow):
                 self.project_dialog.reject()
             self.closing = True
             self.capture_pending = False
+            # An unfinished recording is discarded; a running recognition is stopped.
+            if self.voice_recorder is not None:
+                self.voice_recorder.stop()
+                self.voice_recorder = None
+            self.voice_cancel.set()
+            self.voice_timer.stop()
             self.timer.stop()
             self.delivery_timer.stop()
             self.layout_timer.stop()
@@ -2078,7 +3428,22 @@ class Window(QMainWindow):
             event.accept()
 
 
+def report_helper(target):
+    """Write which Ubuntu helper this program carries: its revision and the hash of each file.
+
+    Used by the release checks to ask a built program, not its source tree, what it would install.
+    """
+    import hashlib
+    sources = helper_sources()
+    report = {"revision": helper_revision(sources), "frozen": bool(getattr(sys, "frozen", False)),
+              "files": {name: hashlib.sha256(text.encode("utf-8")).hexdigest() for name, text in sources.items()}}
+    Path(target).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--helper-revision":
+        return report_helper(sys.argv[2])
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)

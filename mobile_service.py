@@ -24,17 +24,26 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 import core
+import theme
+import themepacks
+import voice
+from desktop_link import DesktopLink, TARGETS
 from device_auth import (DEVICE_COOKIE, DEVICE_TTL, PAIR_CODE_TTL,
                          create_device_tables, device_database, initialize_access,
                          issue_pairing_code, list_devices, password_hash,
                          restrict_local_access, revoke_device)
-from media import build_bundle, compose_prompt, kind, upload_bundle
+from media import build_bundle, compose_prompt, discard_bundle, kind, sweep_bundles, upload_bundle
 from reply_translations import IncrementalReply, ReplyCache, translation_key, translation_revision
 
 WEB = Path(__file__).parent / "mobile_web"
 TERMINAL_STATES = {"translated", "pasted", "submitted", "failed", "unknown"}
 ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 MAX_UPLOAD = 256 * 1024 * 1024
+# A reply translation that finishes this quickly answers its own POST, so the
+# browser does not wait for its next one-second poll after every segment.
+REPLY_JOB_WAIT = 2.5
+# Segments already paid for are replayed from the cache in one request.
+REPLAY_LIMIT = 200
 RUNNING_ATTACHMENT_REASON = "Claude 正在运行，可追加文字；附件请在 Ubuntu 添加或等任务空闲后发送。"
 DESKTOP_KEYS = {"Return", "Enter", "Tab", "BackSpace", "Delete", "Escape", "Left", "Right", "Up", "Down",
                 "Home", "End", "Prior", "Next", "Page_Up", "Page_Down", "Shift_L+Tab", "Alt_L+Tab", "Super_L",
@@ -102,14 +111,18 @@ class RequestSizeLimit:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        limit = MAX_UPLOAD + 65536 if scope["path"] == "/api/uploads" else 1024 * 1024
+        limit, too_large = 1024 * 1024, "请求过大，单个附件请控制在 256 MB 内。"
+        if scope["path"] == "/api/uploads":
+            limit = MAX_UPLOAD + 65536
+        elif scope["path"] == "/api/voice":
+            limit, too_large = voice.MAX_WAV_BYTES, f"录音过长，请控制在 {voice.MAX_SECONDS // 60} 分钟以内。"
         headers = dict(scope.get("headers", []))
         try:
             length = int(headers.get(b"content-length", b"0"))
         except ValueError:
             length = 0
         if length > limit:
-            return await JSONResponse({"detail": "请求过大，单个附件请控制在 256 MB 内。"}, status_code=413)(scope, receive, send)
+            return await JSONResponse({"detail": too_large}, status_code=413)(scope, receive, send)
         received = 0
 
         async def bounded_receive():
@@ -117,7 +130,7 @@ class RequestSizeLimit:
             message = await receive()
             received += len(message.get("body", b""))
             if received > limit:
-                raise HTTPException(413, "请求过大，单个附件请控制在 256 MB 内。")
+                raise HTTPException(413, too_large)
             return message
 
         await self.app(scope, bounded_receive, send)
@@ -148,9 +161,15 @@ class LoginRequest(BaseModel):
     label: str = Field(default="浏览器设备", min_length=1, max_length=80, pattern=r"^[^\x00-\x1f\x7f]+$")
 
 
+class UploadReleaseRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    ids: list[str] = Field(min_length=1, max_length=200)
+
+
 class DesktopViewerRequest(BaseModel):
     model_config = {"extra": "forbid"}
     viewer_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    target: Literal["ubuntu", "windows"] = "ubuntu"
 
 
 class DesktopInputRequest(DesktopViewerRequest):
@@ -229,8 +248,21 @@ def service_instance(data_dir):
         handle.close()
 
 
+class SingleRequests:
+    """Desktop requests through an injected client, one call at a time."""
+
+    def __init__(self, factory):
+        self.factory = factory
+
+    def call(self, connection, action, timeout=30, **values):
+        return self.factory(connection).action(action, timeout=timeout, **values)
+
+    def close(self):
+        pass
+
+
 class MobileBridge:
-    def __init__(self, data_dir, *, ssh_factory=core.SSH, translator_factory=None):
+    def __init__(self, data_dir, *, ssh_factory=core.SSH, translator_factory=None, desktop_links=None):
         self.data_dir = Path(data_dir)
         self.directory = self.data_dir / "mobile"
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -239,7 +271,13 @@ class MobileBridge:
         self.translator_factory = translator_factory
         self.lock = threading.RLock()
         self.remote_lock = threading.Lock()
-        self.desktop_frame_lock = threading.Lock()
+        # A Windows host is a different machine: its input never waits for Ubuntu work.
+        self.windows_lock = threading.Lock()
+        self.desktop_frame_locks = {target: threading.Lock() for target in TARGETS}
+        if desktop_links is None:
+            desktop_links = ({"ubuntu": DesktopLink("ubuntu", single_factory=core.SSH), "windows": DesktopLink("windows")}
+                             if ssh_factory is core.SSH else {target: SingleRequests(ssh_factory) for target in TARGETS})
+        self.desktop_links = desktop_links
         self.event = threading.Event()
         self.stop_event = threading.Event()
         self.threads = []
@@ -265,6 +303,8 @@ class MobileBridge:
         self.receipt_due = {}
         self.receipt_lock = threading.Lock()
         self.receipt_event = threading.Event()
+        self.job_finished = threading.Condition()
+        self.voice_lock = threading.Lock()
         with self.database() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS jobs (
@@ -280,9 +320,14 @@ class MobileBridge:
                     result TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL);
             """)
             create_device_tables(db)
+            if "target" not in {row[1] for row in db.execute("PRAGMA table_info(desktop_inputs)")}:
+                db.execute("ALTER TABLE desktop_inputs ADD COLUMN target TEXT NOT NULL DEFAULT 'ubuntu'")
             db.execute("UPDATE jobs SET state='unknown', error=?, updated_at=? WHERE state='running'",
                        ("后台曾在操作中重启，请检查 Ubuntu 和发送记录后再决定下一步。", time.time()))
             db.execute("UPDATE desktop_inputs SET state='unknown',updated_at=? WHERE state='pending'", (time.time(),))
+        # No send survives a restart, so every generated preview folder is stale.
+        sweep_bundles(self.directory, 0, time.time())
+        voice.sweep_scratch(self.data_dir, time.time())
 
     @contextmanager
     def database(self):
@@ -311,13 +356,33 @@ class MobileBridge:
         key = core.unprotect_key(profile.get("key_encrypted", "")) or os.environ.get(profile.get("key_env", ""), "")
         return core.Translator(profile, key)
 
-    def desktop_connection(self):
-        connection = dict(self.config()["ssh"])
+    def desktop_connection(self, target="ubuntu"):
+        config = self.config()
+        if target == "windows":
+            host = str((config.get("windows") or {}).get("host") or "").strip()
+            if not host:
+                raise HTTPException(400, "尚未配置 Windows 主机。请在桌面「设置 → Ubuntu / SSH」填写 Windows 主机的 SSH 别名。")
+            connection = {"host": host, "target": "windows"}
+        else:
+            connection = dict(config["ssh"])
         revision = hashlib.sha256(json.dumps(connection, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         return connection, revision
 
-    def desktop_viewer(self, device_id, viewer_id, *, create=False):
-        connection, revision = self.desktop_connection()
+    def desktop_lock(self, target):
+        return self.windows_lock if target == "windows" else self.remote_lock
+
+    def release_idle_desktop_links(self):
+        """Close a kept-open desktop session once nobody is looking at that host."""
+        now = time.monotonic()
+        with self.lock:
+            watched = {entry["target"] for entry in self.desktop_viewers.values()
+                       if not entry["closed"] and now - entry["seen"] <= 120}
+        for target, link in self.desktop_links.items():
+            if target not in watched:
+                link.close()
+
+    def desktop_viewer(self, device_id, viewer_id, *, create=False, target="ubuntu"):
+        connection, revision = self.desktop_connection(target)
         now = time.monotonic()
         with self.lock:
             for identifier, entry in list(self.desktop_viewers.items()):
@@ -329,37 +394,47 @@ class MobileBridge:
                     raise HTTPException(409, "桌面查看已结束，请重新打开。")
                 if len(self.desktop_viewers) >= 32:
                     raise HTTPException(429, "打开的桌面画面较多，请先关闭其他画面。")
-                entry = {"device_id": device_id, "connection_revision": revision, "seen": now,
+                entry = {"device_id": device_id, "connection_revision": revision, "seen": now, "target": target,
                          "closed": False, "session_id": "", "frames": {}, "input_epoch": 0}
                 self.desktop_viewers[viewer_id] = entry
             if entry["device_id"] != device_id:
                 raise HTTPException(403, "这个桌面画面不属于当前设备。")
+            if entry["target"] != target:
+                raise HTTPException(409, "这个桌面画面属于另一台主机，请重新打开。")
             if entry["closed"] or entry["connection_revision"] != revision:
                 raise HTTPException(409, "桌面连接已结束或已变化，请重新打开。")
             entry["seen"] = now
             return entry, connection, revision
 
-    def desktop_frame(self, device_id, viewer_id, image_hash=""):
-        entry, connection, revision = self.desktop_viewer(device_id, viewer_id, create=True)
+    def desktop_frame(self, device_id, viewer_id, image_hash="", target="ubuntu"):
+        entry, connection, revision = self.desktop_viewer(device_id, viewer_id, create=True, target=target)
+        host = TARGETS[target]
         with self.lock:
             input_epoch = entry["input_epoch"]
         # Reading pixels does not take over focus. Keep it independent from the
         # comparatively slow Claude accessibility read and foreground job queue.
-        if not self.desktop_frame_lock.acquire(blocking=False):
+        frame_lock = self.desktop_frame_locks[target]
+        if not frame_lock.acquire(blocking=False):
             raise HTTPException(409, "正在读取桌面画面，请稍后刷新。")
         try:
-            frame = self.ssh_factory(connection).action("desktop_frame", viewer_id=viewer_id, timeout=30)
+            frame = self.desktop_links[target].call(connection, "desktop_frame", timeout=30, viewer_id=viewer_id,
+                                                    **({"image_hash": image_hash} if image_hash else {}))
             if not isinstance(frame, dict) or frame.get("mime") != "image/jpeg":
-                raise core.BridgeError("Ubuntu 未返回有效的桌面画面。")
+                raise core.BridgeError(f"{host} 未返回有效的桌面画面。")
+            # The host may answer "same pixels as the hash you already show" and
+            # leave the image out. Only the exact hash this viewer sent counts.
+            unchanged = bool(image_hash) and frame.get("unchanged") is True and frame.get("image_base64") == "" \
+                and isinstance(frame.get("image_hash"), str) and hmac.compare_digest(frame["image_hash"], image_hash)
             image = frame.get("image_base64", "")
-            if not isinstance(image, str) or not image or len(image) > 1400000:
-                raise core.BridgeError("桌面画面过大或无效。")
-            try:
-                raw = base64.b64decode(image, validate=True)
-            except (ValueError, TypeError):
-                raise core.BridgeError("桌面画面编码无效。") from None
-            if len(raw) > 1024 * 1024 or not raw.startswith(b"\xff\xd8\xff"):
-                raise core.BridgeError("桌面图片格式无效。")
+            if not unchanged:
+                if not isinstance(image, str) or not image or len(image) > 1400000:
+                    raise core.BridgeError("桌面画面过大或无效。")
+                try:
+                    raw = base64.b64decode(image, validate=True)
+                except (ValueError, TypeError):
+                    raise core.BridgeError("桌面画面编码无效。") from None
+                if len(raw) > 1024 * 1024 or not raw.startswith(b"\xff\xd8\xff"):
+                    raise core.BridgeError("桌面图片格式无效。")
             for name, maximum in (("width", 1600), ("height", 1600), ("desktop_width", 32768), ("desktop_height", 32768)):
                 if type(frame.get(name)) is not int or not 1 <= frame[name] <= maximum:
                     raise core.BridgeError("桌面画面尺寸无效。")
@@ -372,8 +447,8 @@ class MobileBridge:
                 raise core.BridgeError("桌面画面时间无效。")
             if expires <= time.time() or captured > time.time() + 60:
                 raise core.BridgeError("桌面画面已过期，请重新读取。")
-            if self.desktop_connection()[1] != revision:
-                raise HTTPException(409, "Ubuntu 连接已变化，请重新打开桌面。")
+            if self.desktop_connection(target)[1] != revision:
+                raise HTTPException(409, f"{host} 连接已变化，请重新打开桌面。")
             with self.lock:
                 if (entry["closed"] or self.desktop_viewers.get(viewer_id) is not entry
                         or entry["input_epoch"] != input_epoch):
@@ -386,14 +461,16 @@ class MobileBridge:
                 while len(entry["frames"]) > 3:
                     entry["frames"].pop(next(iter(entry["frames"])))
             response = {name: frame[name] for name in ("session_id", "frame_id", "captured_at", "expires_at", "mime",
-                "image_base64", "width", "height", "desktop_width", "desktop_height")}
-            current_hash = hashlib.sha256(raw).hexdigest()
-            response.update(image_hash=current_hash, unchanged=bool(image_hash and hmac.compare_digest(image_hash, current_hash)))
-            if response["unchanged"]:
-                response["image_base64"] = ""
+                "width", "height", "desktop_width", "desktop_height")}
+            if unchanged:
+                response.update(image_base64="", image_hash=image_hash, unchanged=True)
+            else:
+                current_hash = hashlib.sha256(raw).hexdigest()
+                same = bool(image_hash and hmac.compare_digest(image_hash, current_hash))
+                response.update(image_base64="" if same else image, image_hash=current_hash, unchanged=same)
             return response
         finally:
-            self.desktop_frame_lock.release()
+            frame_lock.release()
 
     @staticmethod
     def desktop_receipt(result, request_id, fingerprint):
@@ -425,19 +502,22 @@ class MobileBridge:
             if previous["fingerprint"] != fingerprint or previous["viewer_id"] != payload["viewer_id"]:
                 raise HTTPException(409, "原操作编号的内容已变化，不会再次执行。")
             return json.loads(previous["result"]) if previous["result"] else self.desktop_receipt(None, payload["request_id"], fingerprint)
-        entry, connection, revision = self.desktop_viewer(device_id, payload["viewer_id"])
+        target = payload.get("target", "ubuntu")
+        host = TARGETS[target]
+        entry, connection, revision = self.desktop_viewer(device_id, payload["viewer_id"], target=target)
         with self.lock:
             frame = entry["frames"].get(payload["frame_id"])
             if not frame or frame["session_id"] != payload["session_id"] or time.monotonic() >= frame["expires"]:
                 raise HTTPException(409, "画面已过期，请刷新后再操作。")
-        if not self.remote_lock.acquire(blocking=False):
-            raise HTTPException(409, "Ubuntu 正在处理 Bridge 操作，本次桌面输入尚未执行。")
+        lock = self.desktop_lock(target)
+        if not lock.acquire(blocking=False):
+            raise HTTPException(409, f"{host} 正在处理 Bridge 操作，本次桌面输入尚未执行。")
         try:
             with self.lock:
                 if entry["closed"] or entry["frames"].get(payload["frame_id"]) is not frame or time.monotonic() >= frame["expires"]:
                     raise HTTPException(409, "桌面画面已结束或过期，本次输入尚未执行。")
-            if self.desktop_connection()[1] != revision:
-                raise HTTPException(409, "Ubuntu 连接已变化，本次桌面输入尚未执行。")
+            if self.desktop_connection(target)[1] != revision:
+                raise HTTPException(409, f"{host} 连接已变化，本次桌面输入尚未执行。")
             with self.database() as db:
                 db.execute("BEGIN IMMEDIATE")
                 previous = db.execute("SELECT * FROM desktop_inputs WHERE id=?", (payload["request_id"],)).fetchone()
@@ -445,19 +525,22 @@ class MobileBridge:
                     if previous["device_id"] != device_id or previous["fingerprint"] != fingerprint:
                         raise HTTPException(409, "桌面操作编号已使用。")
                     return json.loads(previous["result"]) if previous["result"] else self.desktop_receipt(None, payload["request_id"], fingerprint)
-                db.execute("INSERT INTO desktop_inputs(id,device_id,viewer_id,connection_revision,fingerprint,state,created_at,updated_at) VALUES(?,?,?,?,?,'pending',?,?)",
-                    (payload["request_id"], device_id, payload["viewer_id"], revision, fingerprint, time.time(), time.time()))
+                db.execute("INSERT INTO desktop_inputs(id,device_id,viewer_id,connection_revision,fingerprint,state,created_at,updated_at,target) VALUES(?,?,?,?,?,'pending',?,?,?)",
+                    (payload["request_id"], device_id, payload["viewer_id"], revision, fingerprint, time.time(), time.time(), target))
             with self.lock:
                 entry["input_epoch"] += 1
                 entry["frames"].clear()
             try:
-                result = self.ssh_factory(connection).action("desktop_input", viewer_id=payload["viewer_id"],
-                    session_id=payload["session_id"], frame_id=payload["frame_id"], request_id=payload["request_id"], event=event, timeout=25)
+                # The fingerprint travels with the request so that every helper
+                # records the same identity for this request number.
+                result = self.desktop_links[target].call(connection, "desktop_input", timeout=25, viewer_id=payload["viewer_id"],
+                    session_id=payload["session_id"], frame_id=payload["frame_id"], request_id=payload["request_id"],
+                    event=event, fingerprint=fingerprint)
             except Exception:
                 result = None
             return self.save_desktop_receipt(payload["request_id"], self.desktop_receipt(result, payload["request_id"], fingerprint))
         finally:
-            self.remote_lock.release()
+            lock.release()
 
     def desktop_status(self, device_id, payload):
         with self.database() as db:
@@ -471,18 +554,23 @@ class MobileBridge:
         payload = {**payload, "fingerprint": row["fingerprint"]}
         if row["state"] in {"applied", "not_applied"} and row["result"]:
             return json.loads(row["result"])
-        connection, revision = self.desktop_connection()
-        if row["connection_revision"] != revision or not self.remote_lock.acquire(blocking=False):
+        target = row["target"] if row["target"] in TARGETS else "ubuntu"
+        try:
+            connection, revision = self.desktop_connection(target)
+        except HTTPException:
+            return self.desktop_receipt(None, payload["request_id"], payload["fingerprint"])
+        lock = self.desktop_lock(target)
+        if row["connection_revision"] != revision or not lock.acquire(blocking=False):
             return self.desktop_receipt(None, payload["request_id"], payload["fingerprint"])
         try:
             try:
-                result = self.ssh_factory(connection).action("desktop_input_status", viewer_id=payload["viewer_id"],
-                    request_id=payload["request_id"], fingerprint=payload["fingerprint"], timeout=15)
+                result = self.desktop_links[target].call(connection, "desktop_input_status", timeout=15,
+                    viewer_id=payload["viewer_id"], request_id=payload["request_id"], fingerprint=payload["fingerprint"])
             except Exception:
                 result = None
             return self.save_desktop_receipt(payload["request_id"], self.desktop_receipt(result, payload["request_id"], payload["fingerprint"]))
         finally:
-            self.remote_lock.release()
+            lock.release()
 
     def desktop_close(self, device_id, viewer_id):
         with self.lock:
@@ -492,16 +580,18 @@ class MobileBridge:
             if entry:
                 entry["closed"] = True
                 entry["frames"].clear()
-        if entry and self.remote_lock.acquire(blocking=False):
+        lock = self.desktop_lock(entry["target"]) if entry else None
+        if entry and lock.acquire(blocking=False):
             try:
-                connection, revision = self.desktop_connection()
-                if entry["connection_revision"] == revision:
-                    try:
-                        self.ssh_factory(connection).action("desktop_close", viewer_id=viewer_id, timeout=10)
-                    except Exception:
-                        pass
+                try:
+                    connection, revision = self.desktop_connection(entry["target"])
+                    if entry["connection_revision"] == revision:
+                        self.desktop_links[entry["target"]].call(connection, "desktop_close", timeout=10, viewer_id=viewer_id)
+                except Exception:
+                    pass
             finally:
-                self.remote_lock.release()
+                lock.release()
+        self.release_idle_desktop_links()
         return {"closed": True}
 
     def job(self, job_id):
@@ -584,6 +674,25 @@ class MobileBridge:
             db.execute("UPDATE jobs SET state=?,phase=?,result=?,error=?,updated_at=? WHERE id=?",
                        (state, phase, json.dumps(merged, ensure_ascii=False) if merged else None,
                         error, time.time(), job_id))
+        if state in TERMINAL_STATES:
+            with self.job_finished:
+                self.job_finished.notify_all()
+
+    def worker_alive(self):
+        return bool(self.threads and self.threads[0].is_alive() and not self.worker_error)
+
+    def await_job(self, job_id, seconds=REPLY_JOB_WAIT):
+        """Return the job, waiting briefly for a running worker to finish it."""
+        deadline = time.monotonic() + seconds
+        with self.job_finished:
+            while self.worker_alive() and not self.stop_event.is_set():
+                with self.database() as db:
+                    row = db.execute("SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+                remaining = deadline - time.monotonic()
+                if row is None or row["state"] in TERMINAL_STATES or remaining <= 0:
+                    break
+                self.job_finished.wait(min(remaining, .25))
+        return self.job(job_id)
 
     def request_receipt(self, job_id):
         with self.lock:
@@ -692,8 +801,11 @@ class MobileBridge:
         return {"csrf": csrf, "profiles": profiles, "default_profile": config["provider"],
                 "target": target, "reply": reply,
                 "connection_revision": hashlib.sha256(json.dumps(config.get("ssh", {}), ensure_ascii=False, sort_keys=True).encode()).hexdigest(),
-                "capabilities": {"incremental_reply_translation": True},
-                "worker": {"online": bool(self.threads and self.threads[0].is_alive() and not self.worker_error),
+                "capabilities": {"incremental_reply_translation": True,
+                                 "voice_input": voice.configured(config.get("voice"), self.data_dir),
+                                 "theme_packs": True,
+                                 "windows_desktop": bool(str((config.get("windows") or {}).get("host") or "").strip())},
+                "worker": {"online": self.worker_alive(),
                            "busy": active is not None},
                 "active_job": self.job(active) if active else None}
 
@@ -865,7 +977,9 @@ class MobileBridge:
                           "awaiting_input": awaiting_input, "question": (question or {}) if awaiting_input else None,
                           "updated_at": time.time(), "error": "",
                           "read_status": "waiting_input" if awaiting_input else reply.get("read_status") or ("ready" if raw else "empty"),
-                          "read_reason": reply.get("read_reason", ""), "scope": scope, "message_count": count, "turn_id": turn_id}
+                          "read_reason": reply.get("read_reason", ""), "scope": scope, "message_count": count, "turn_id": turn_id,
+                          # Kept from an earlier read of this same turn while one of its rows cannot be attributed.
+                          "preserved": reply.get("preserved") is True or reply.get("provisional") is True}
             self.code_blocks = [value for value in reply.get("code_blocks", []) if isinstance(value, str)]
             if self.target.get("context") == expected_context:
                 if awaiting_input:
@@ -950,6 +1064,21 @@ class MobileBridge:
                 if whole_cached:
                     stream.seed_cached(whole_cached)
             chunk = stream.next_chunk()
+            # Catch up on segments that are already in the cache here, instead
+            # of one queued job and one browser poll for each of them.
+            replayed, replayed_failures = None, []
+            while chunk is not None and len(replayed_failures) < REPLAY_LIMIT:
+                cached = self.reply_cache.get(translation_key(chunk["source"], profile, profile_id,
+                                                              chunk["code_blocks"]), chunk["source"])
+                if not cached or not stream.accept(chunk, cached):
+                    break
+                replayed = cached
+                replayed_failures.append((hashlib.sha256(json.dumps(["live-reply-attempt-v1", scope,
+                    chunk["prefix"]], ensure_ascii=False).encode()).hexdigest(),))
+                chunk = stream.next_chunk()
+        if replayed_failures:
+            with self.database() as db:
+                db.executemany("DELETE FROM reply_attempts WHERE key=?", replayed_failures)
         if chunk is not None:
             key = translation_key(chunk["source"], profile, profile_id, chunk["code_blocks"])
             # A growing unfinished suffix must not automatically retry a failed
@@ -1011,7 +1140,8 @@ class MobileBridge:
                     and self.reply.get("text") == stream.source and self.code_blocks == stream.code_blocks):
                 whole_snapshot = (translation_key(stream.source, profile, profile_id, stream.code_blocks),
                                   stream.source, {"text": stream.render(),
-                                  "model": result.get("model", "") if chunk is not None else profile.get("model", "")})
+                                  "model": result.get("model", "") if chunk is not None else
+                                  replayed.get("model", "") if replayed is not None else profile.get("model", "")})
         if whole_snapshot:
             self.reply_cache.put(*whole_snapshot)
         return response
@@ -1025,6 +1155,46 @@ class MobileBridge:
                     raise core.BridgeError("附件已不可用，请重新选择。")
                 paths.append(row[0])
         return paths
+
+    def transcribe_voice(self, data):
+        """Turn one recording from the phone into text on this PC; nothing is sent anywhere."""
+        if not self.voice_lock.acquire(blocking=False):
+            raise HTTPException(409, "正在识别上一段语音，请稍候再试。")
+        try:
+            return {"text": voice.transcribe(data, self.config().get("voice"), data_dir=self.data_dir)}
+        finally:
+            self.voice_lock.release()
+
+    def release_uploads(self, identifiers):
+        """Delete Bridge's copies of attachments that no retained browser draft uses.
+
+        The browser names the uploads it dropped. A waiting or running job keeps
+        its files; finished jobs never read them again.
+        """
+        wanted = [value for value in dict.fromkeys(identifiers) if isinstance(value, str) and ID_PATTERN.fullmatch(value)]
+        released, kept = [], []
+        root = self.directory / "uploads"
+        with self.database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            active = set()
+            for row in db.execute("SELECT payload FROM jobs WHERE state IN ('queued','running')"):
+                active.update(json.loads(row[0]).get("attachment_ids", []))
+            for identifier in wanted:
+                if identifier in active:
+                    kept.append(identifier)
+                    continue
+                row = db.execute("SELECT path FROM uploads WHERE id=?", (identifier,)).fetchone()
+                folder = root / identifier
+                if row is not None and Path(row[0]).parent == folder and not folder.is_symlink():
+                    try:
+                        Path(row[0]).unlink(missing_ok=True)
+                        folder.rmdir()
+                    except OSError:
+                        kept.append(identifier)
+                        continue
+                db.execute("DELETE FROM uploads WHERE id=?", (identifier,))
+                released.append(identifier)
+        return {"released": released, "kept": kept}
 
     def run_next_job(self):
         with self.database() as db:
@@ -1042,6 +1212,7 @@ class MobileBridge:
         config = None
         english = payload["english"]
         delivery_info = None
+        bundle = None
         try:
             config = self.config()
             action = payload["action"]
@@ -1206,6 +1377,8 @@ class MobileBridge:
                 self.request_receipt(job_id)
             return True
         finally:
+            # Generated previews are per-send scratch files; Ubuntu holds the verified copies.
+            discard_bundle(bundle, self.directory)
             with self.lock:
                 self.active_job = None
                 self.active_job_action = None
@@ -1245,8 +1418,10 @@ class MobileBridge:
                     active = self.active_job
                     translating_reply = self.active_job_action == "translate_reply"
                     recent = time.monotonic() - self.last_seen < 45
-                    desktop_active = any(not entry["closed"] and time.monotonic() - entry["seen"] < 45
+                    desktop_active = any(not entry["closed"] and entry["target"] == "ubuntu"
+                                         and time.monotonic() - entry["seen"] < 45
                                          for entry in self.desktop_viewers.values())
+                self.release_idle_desktop_links()
                 if self.projects_requested.is_set() and active is None:
                     self.fetch_projects()
                 elif recent and not desktop_active and (active is None or translating_reply):
@@ -1275,6 +1450,8 @@ class MobileBridge:
         self.event.set()
         self.receipt_event.set()
         self.capture_wake.set()
+        for link in self.desktop_links.values():
+            link.close()
 
 
 def create_app(data_dir, public_origin, *, start_worker=True, bridge=None):
@@ -1326,8 +1503,8 @@ def create_app(data_dir, public_origin, *, start_worker=True, bridge=None):
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Content-Security-Policy"] = "default-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
-        if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'")
+        if request.url.path.startswith("/api/") and "Cache-Control" not in response.headers:
             response.headers["Cache-Control"] = "no-store"
         if secure:
             response.headers["Strict-Transport-Security"] = "max-age=31536000"
@@ -1398,7 +1575,7 @@ def create_app(data_dir, public_origin, *, start_worker=True, bridge=None):
     @app.post("/api/desktop/frame")
     def desktop_frame(payload: DesktopFrameRequest, request: Request):
         session(request, mutation=True)
-        return service.desktop_frame(request.state.device["id"], payload.viewer_id, payload.image_hash)
+        return service.desktop_frame(request.state.device["id"], payload.viewer_id, payload.image_hash, payload.target)
 
     @app.post("/api/desktop/input")
     def desktop_input(payload: DesktopInputRequest, request: Request):
@@ -1415,6 +1592,29 @@ def create_app(data_dir, public_origin, *, start_worker=True, bridge=None):
         session(request, mutation=True)
         return service.desktop_close(request.state.device["id"], payload.viewer_id)
 
+    @app.get("/api/themes")
+    def themes(request: Request):
+        # Theme packs are content on this PC; the page gets colours and icon shapes, never a local path.
+        session(request)
+        packs = themepacks.discover(data_dir)[0]
+        return {"themes": [{**themepacks.public(pack), "variables": theme.web_variables(None, pack),
+                            "chime": [list(note) for note in pack["chime"] or []]}
+                           for pack in sorted(packs.values(), key=lambda item: (not item["builtin"], item["name"]))]}
+
+    @app.get("/api/themes/{pack_id}/background")
+    def theme_background(pack_id: str, request: Request):
+        session(request)
+        pack = themepacks.discover(data_dir)[0].get(pack_id) if themepacks.PACK_ID.fullmatch(pack_id) else None
+        if pack is None or pack["background"] is None:
+            raise HTTPException(404)
+        kinds = {".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                 ".webp": "image/webp", ".bmp": "image/bmp"}
+        response = FileResponse(pack["background"], media_type=kinds[pack["background"].suffix.lower()],
+                                headers={"Cache-Control": "private, max-age=3600"})
+        # A picture only: opened on its own it may not run scripts or load anything.
+        response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+        return response
+
     @app.get("/api/projects")
     def projects(request: Request, refresh: bool = False):
         session(request)
@@ -1423,7 +1623,10 @@ def create_app(data_dir, public_origin, *, start_worker=True, bridge=None):
     @app.post("/api/jobs")
     def jobs(payload: JobRequest, request: Request):
         session(request, mutation=True)
-        return service.enqueue(payload)
+        job = service.enqueue(payload)
+        if payload.action == "translate_reply" and job["state"] not in TERMINAL_STATES:
+            return service.await_job(payload.id)
+        return job
 
     @app.get("/api/jobs/{job_id}")
     def job(job_id: str, request: Request):
@@ -1466,6 +1669,17 @@ def create_app(data_dir, public_origin, *, start_worker=True, bridge=None):
         finally:
             await item.close()
         return {"id": identifier, "name": path.name, "kind": file_kind, "size": size}
+
+    @app.post("/api/voice")
+    async def voice_input(request: Request):
+        session(request, mutation=True)
+        recording = await request.body()
+        return await asyncio.to_thread(service.transcribe_voice, recording)
+
+    @app.post("/api/uploads/release")
+    def release_uploads(payload: UploadReleaseRequest, request: Request):
+        session(request, mutation=True)
+        return service.release_uploads(payload.ids)
 
     @app.get("/")
     def index():

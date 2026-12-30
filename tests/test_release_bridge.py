@@ -288,3 +288,101 @@ def test_cli_supports_isolated_source_and_destination(project, capsys):
                          "--install-dir", str(project.install), "--web-dir", str(project.web)]) == 0
     second = json.loads(capsys.readouterr().out)
     assert second["version"] != first
+
+
+# --- The Ubuntu helper a release installs -----------------------------------------------------------------
+HELPER = {"remote.py": 'VERSION = "1.27.17"\n# remote\n', "desktop_remote.py": 'VERSION = "1.27.17"\n# corrected reader\n',
+          "desktop_stream.py": 'VERSION = "1.27.17"\n# stream\n'}
+
+
+def with_helper(project, files=HELPER):
+    for name, text in files.items():
+        (project.root / name).write_bytes(text.encode("utf-8"))
+    return release.helper_revision(project.root)
+
+
+def reporting(revision):
+    """Stands in for running the built program with --helper-revision."""
+    def run(command, **options):
+        assert command[1] == "--helper-revision" and options["check"] is True
+        Path(command[2]).write_text(json.dumps({"revision": revision}), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0)
+    return run
+
+
+def test_helper_revision_matches_the_programs_and_ignores_line_endings(project, tmp_path, monkeypatch):
+    import core
+    revision = with_helper(project)
+    monkeypatch.setattr(core, "RESOURCE_DIR", project.root)
+    assert revision == core.helper_revision() == core.helper_revision(HELPER)
+    windows = tmp_path / "checked-out-on-windows"
+    windows.mkdir()
+    for name, text in HELPER.items():
+        (windows / name).write_bytes(text.replace("\n", "\r\n").encode("utf-8"))
+    assert release.helper_revision(windows) == revision, "A CRLF checkout is the same helper"
+    (windows / "desktop_remote.py").write_bytes(b'VERSION = "1.27.17"\n# older reader\n')
+    assert release.helper_revision(windows) != revision, "Same version text, other code"
+    (windows / "desktop_stream.py").unlink()
+    with pytest.raises(release.ReleaseError, match="不完整"):
+        release.helper_revision(windows)
+    assert release.helper_revision(tmp_path / "nothing-here") is None
+
+
+def test_built_program_is_asked_which_helper_it_carries(project, tmp_path):
+    revision = with_helper(project)
+    executable = project.root / "dist" / "ClaudeBridge.exe"
+    assert release.verify_desktop_helper(executable, revision, run=reporting(revision)) == revision
+    with pytest.raises(release.ReleaseError) as stale:
+        release.verify_desktop_helper(executable, revision, run=reporting("0" * 64))
+    assert "000000000000" in str(stale.value) and revision[:12] in str(stale.value) and "--skip-build" in str(stale.value)
+
+    def crashes(command, **options):
+        raise subprocess.CalledProcessError(1, command)
+
+    def silent(command, **options):
+        return subprocess.CompletedProcess(command, 0)
+
+    for run in (crashes, silent, reporting(None)):
+        with pytest.raises(release.ReleaseError):
+            release.verify_desktop_helper(executable, revision, run=run)
+
+
+def test_a_stale_build_is_not_installed_and_nothing_else_is_published(project):
+    revision = with_helper(project)
+    seen = []
+
+    def stale(executable, expected):
+        seen.append((executable, expected))
+        raise release.ReleaseError("Synthetic stale build")
+
+    with pytest.raises(release.ReleaseError, match="Synthetic stale build"):
+        publish(project, skip_build=True, helper_check=stale)
+    assert seen == [(project.root / "dist" / "ClaudeBridge.exe", revision)]
+    assert (project.install / "ClaudeBridge.exe").read_bytes() == b"old-desktop", "The installed program is untouched"
+    assert all((project.web / name).read_bytes() == content for name, content in project.old.items()), "So is the phone page"
+    assert (project.install / "data" / "config.json").read_bytes() == b"synthetic-config-must-stay"
+
+
+def test_release_reports_the_helper_and_whether_the_phone_backend_has_the_same(project):
+    revision = with_helper(project)
+    checked = []
+    current = lambda executable, expected: checked.append(expected)
+    result = publish(project, skip_build=True, helper_check=current)
+    assert checked == [revision] and result["helper_revision"] == revision and result["mobile_helper"] == "absent"
+    assert "mobile_helper_note" not in result and result["desktop_updated"]
+
+    backend = project.install / "mobile-service"
+    for name, text in HELPER.items():
+        (backend / name).write_bytes(text.encode("utf-8"))
+    assert publish(project, skip_build=True, helper_check=current)["mobile_helper"] == "current"
+    (backend / "desktop_remote.py").write_bytes(b'VERSION = "1.27.17"\n# older reader\n')
+    older = release.helper_revision(backend)
+    result = publish(project, skip_build=True, helper_check=current)
+    assert result["mobile_helper"] == "outdated" and older[:12] in result["mobile_helper_note"] and revision[:12] in result["mobile_helper_note"]
+    assert (backend / "desktop_remote.py").read_bytes() == b'VERSION = "1.27.17"\n# older reader\n', "Reported, not changed"
+    assert (backend / "backend.py").read_bytes() == b"synthetic-backend-must-stay"
+
+    # Publishing only the phone page does not build or run the program.
+    def unexpected(executable, expected):
+        raise AssertionError("A web-only release ran the desktop program")
+    assert publish(project, web_only=True, helper_check=unexpected)["mobile_helper"] == "outdated"

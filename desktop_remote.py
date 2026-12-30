@@ -25,6 +25,16 @@ VERSION = "1.19.0"
 STOP_BUTTONS = {"Stop response", "Stop generating", "Stop", "Stop task"}
 CODE_LOCAL_SESSION = re.compile(r"/epitaxy/local_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/?", re.IGNORECASE)
 CODE_NEW_PATHS = {"/epitaxy", "/epitaxy/"}
+# An existing Code conversation that does not run on this computer (a Cloud session): one path segment
+# holding a typed identifier or a UUID. The address alone never makes a page a send target: the open
+# conversation is confirmed from the page as well (see cloud_conversation).
+CODE_CLOUD_SESSION = re.compile(
+    r"/epitaxy/(?!local_)(?:[a-z][a-z0-9]{1,23}_[a-z0-9]{8,128}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/?", re.IGNORECASE)
+CLOUD_SEND_LABELS = {"Send", "Send message", "Send prompt"}
+CLOUD_QUEUE_LABELS = {"Queue", "Queue message", "Queue prompt", "Add to queue"}
+CLOUD_READY_REASON = "可以向这个云端会话发送文字（仅文字，会话空闲时）"
+CLOUD_ATTACHMENT_REASON = "云端会话目前只支持发送文字；附件请在 Ubuntu 的 Claude 里添加。"
+CLOUD_BUSY_REASON = "云端会话正在运行；Bridge 只在它空闲时发送文字，不排队也不插入，请等它完成后再发。"
 sys.path.insert(0, str(TOOLS / "usr/lib/python3/dist-packages"))
 
 
@@ -174,19 +184,175 @@ def code_dock(entry):
     raise DesktopError("Claude Code 的输入区尚未就绪。请检查当前会话。")
 
 
-def new_code_target(attrs, controls):
+# The current Claude layout keeps a new session's selectors in a footer beside the composer, under the same
+# primary shell: "Runs on: Local", "Folder: <display name>" (its path is in the button's native description)
+# and "Model: …". The older layout has "Environment: This computer" and "Folder: <path>" inside the dock.
+FOOTER_SELECTORS = ("Runs on: ", "Folder: ")
+FOOTER_CONTROLS = ("Runs on: ", "Folder: ", "Model: ", "Permissions: ", "Usage: ")
+LOCAL_RUNS_ON = "Local"
+PROMPT_BODY_BUTTONS = {"Add", "Talk to Claude"}
+
+
+def composer_shell(entry):
+    """The primary shell around this composer in the current layout: the entry sits in a rounded composer
+    under a tiles shell. None in the older layout, where everything is inside the dock."""
+    rounded, node = False, getattr(entry, "parent", None)
+    for _ in range(40):
+        if node is None:
+            return None
+        classes = node_classes(node)
+        rounded = rounded or "rounded-composer" in classes
+        if any("tiles-shell" in value for value in classes):
+            return node if rounded else None
+        node = getattr(node, "parent", None)
+    return None
+
+
+def footer_selectors(entry, dock):
+    """The run-location and folder selectors of the current layout, scoped to this composer's own footer.
+
+    Only buttons under the shell that holds this composer count, and only when they all sit in one visible
+    full-width footer that does not contain the prompt. Returns None when this is not the current layout or
+    the footer cannot be pinned down; otherwise the footer, its "Runs on" buttons and its "Folder" buttons.
+    """
+    shell = composer_shell(entry) if entry is not None else None
+    if shell is None:
+        return None
+    found = [node for node in buttons(shell) if showing(node) and node.name.startswith(FOOTER_SELECTORS)]
+    footers = []
+    for selector in found:
+        node = getattr(selector, "parent", None)
+        while node is not None and node != shell and "w-full" not in node_classes(node):
+            node = getattr(node, "parent", None)
+        if node is None or node == shell or not showing(node):
+            return None                               # a selector outside any footer of this shell
+        if node not in footers:
+            footers.append(node)
+    if len(footers) > 1 or footers and any(node == entry for node in walk(footers[0])):
+        return None
+    return {"footer": footers[0] if footers else None,
+            "runs": [node for node in found if node.name.startswith("Runs on: ")],
+            "folders": [node for node in found if node.name.startswith("Folder: ")]}
+
+
+def selector_folder(selector):
+    """The directory a folder selector stands for, from its native description, or None.
+
+    The label shows only a display name; the path is the button's accessible description. It is accepted
+    only as a whole path (absolute, or under ~/) of a directory that exists on this computer.
+    """
+    try:
+        described = selector.description
+    except Exception:
+        described = None
+    if not isinstance(described, str) or not described.strip():
+        described = node_attributes(selector).get("description", "")
+    described = described.strip()
+    if (not described or len(described) > 4096 or re.search(r"[\x00-\x1f\x7f]", described)
+            or not (described.startswith("/") or described == "~" or described.startswith("~/"))):
+        return None
+    try:
+        folder = Path(described).expanduser()
+        if not folder.is_absolute() or not folder.is_dir():
+            return None
+        return folder.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def new_code_target(attrs, controls, entry=None):
+    """The environment and folder a new Code session would start in, or None when they are not both
+    confirmed as a local run in an existing directory. The result is part of the conversation's identity."""
     if urlsplit(attrs["URI"]).path not in CODE_NEW_PATHS:
         return None
     visible = [n for n in buttons(controls) if showing(n)]
     environments = [n for n in visible if n.name.startswith("Environment: ")]
-    folders = [n for n in visible if n.name.startswith("Folder: ")]
-    if len(environments) != 1 or environments[0].name != "Environment: This computer" or len(folders) != 1:
+    if environments or entry is None:
+        folders = [n for n in visible if n.name.startswith("Folder: ")]
+        if len(environments) != 1 or environments[0].name != "Environment: This computer" or len(folders) != 1:
+            return None
+        folder = Path(folders[0].name[len("Folder: "):]).expanduser()
+        if not folder.is_absolute() or not folder.is_dir():
+            return None
+        return {"workspace": str(folder.resolve()),
+                "selector_ids": [node_attributes(n).get("id", "") for n in (environments[0], folders[0])]}
+    footer = footer_selectors(entry, controls)
+    if footer is None or len(footer["runs"]) != 1 or len(footer["folders"]) != 1:
         return None
-    folder = Path(folders[0].name[len("Folder: "):]).expanduser()
-    if not folder.is_absolute() or not folder.is_dir():
+    runs, selector = footer["runs"][0], footer["folders"][0]
+    if runs.name[len("Runs on: "):].strip() != LOCAL_RUNS_ON:
         return None
-    return {"workspace": str(folder.resolve()),
-            "selector_ids": [node_attributes(n).get("id", "") for n in (environments[0], folders[0])]}
+    folder = selector_folder(selector)
+    if folder is None:
+        return None
+    return {"workspace": str(folder), "environment": LOCAL_RUNS_ON, "folder": selector.name[len("Folder: "):].strip(),
+            "selector_ids": [node_attributes(n).get("id", "") for n in (runs, selector)]}
+
+
+def code_setup_reason(route, controls, entry=None):
+    """Why this Code page cannot receive an instruction yet, in terms the user can act on."""
+    if CODE_CLOUD_SESSION.fullmatch(route):
+        return ("云端会话尚未确认：还没有在这个页面上认出已打开的对话（消息列表、已有消息和输入框）。"
+                "请在 Ubuntu 显示这个会话的对话内容后再发送。")
+    if route not in CODE_NEW_PATHS:
+        return ("当前 Code 页面不是可以发送的会话（不是这台 Ubuntu 上的本机会话，也不是已打开的云端会话）。"
+                "请在 Ubuntu 打开一个会话，或用 Bridge 的「切换项目」进入已有会话。")
+    visible = [n.name for n in buttons(controls) if showing(n)]
+    environments = [name[len("Environment: "):].strip() for name in visible if name.startswith("Environment: ")]
+    if not environments and entry is not None and composer_shell(entry) is not None:
+        footer = footer_selectors(entry, controls)
+        if footer is None:
+            return "Code 新会话输入框下方的运行位置和项目目录选项无法唯一确认。请在 Ubuntu 查看后重试。"
+        runs = [node.name[len("Runs on: "):].strip() for node in footer["runs"]]
+        if not runs:
+            return "Code 新会话还没有选择运行环境。请在 Ubuntu 输入框下方把 Runs on 选为 Local 并选择项目目录，或用 Bridge 的「切换项目」进入已有会话。"
+        if len(runs) > 1:
+            return "Code 新会话里出现了多个运行环境选项，无法确认目标。请在 Ubuntu 查看后重试。"
+        if runs[0] != LOCAL_RUNS_ON:
+            return f"Code 新会话的运行位置是「{runs[0][:60]}」，Bridge 只向本机（Local）的新会话发送。请在 Ubuntu 把 Runs on 改为 Local。"
+        if not footer["folders"]:
+            return "Code 新会话还没有选择项目目录。请在 Ubuntu 选择项目文件夹，或用 Bridge 的「切换项目」进入已有会话。"
+        if len(footer["folders"]) > 1:
+            return "Code 新会话里出现了多个项目目录选项，无法确认目标。请在 Ubuntu 查看后重试。"
+        label = footer["folders"][0].name[len("Folder: "):].strip()
+        return (f"Code 新会话的项目「{label[:120]}」没有给出可核对的本机目录（路径缺失，或目录在这台 Ubuntu 上不存在）。"
+                "请在 Ubuntu 重新选择项目文件夹。")
+    folders = [name[len("Folder: "):].strip() for name in visible if name.startswith("Folder: ")]
+    if not environments:
+        return "Code 新会话还没有选择运行环境。请在 Ubuntu 把环境选为 This computer 并选择项目目录，或用 Bridge 的「切换项目」进入已有会话。"
+    if len(environments) > 1:
+        return "Code 新会话里出现了多个运行环境选项，无法确认目标。请在 Ubuntu 查看后重试。"
+    if environments[0] != "This computer":
+        return f"Code 新会话的运行环境是「{environments[0][:60]}」，Bridge 只向 This computer 发送。请在 Ubuntu 把环境改为 This computer。"
+    if not folders:
+        return "Code 新会话还没有选择项目目录。请在 Ubuntu 选择项目文件夹，或用 Bridge 的「切换项目」进入已有会话。"
+    if len(folders) > 1:
+        return "Code 新会话里出现了多个项目目录选项，无法确认目标。请在 Ubuntu 查看后重试。"
+    return f"Code 新会话选择的目录「{folders[0][:160]}」在这台 Ubuntu 上找不到或不是完整路径。请在 Ubuntu 重新选择项目目录。"
+
+
+def cloud_conversation(page, route, entry):
+    """True only for an open, existing Code conversation that is not a local session.
+
+    The address has to have the shape of a session, and the page has to show the conversation itself:
+    the native Prompt as the composer, exactly one message list, and a message in it. Anything else
+    under the Code tab stays an unknown page and is never sent to.
+    """
+    if not CODE_CLOUD_SESSION.fullmatch(route):
+        return False
+    try:
+        if (entry.getRoleName() != "entry" or entry.name != "Prompt"
+                or not {"tiptap", "ProseMirror"}.issubset(node_classes(entry)) or not showing(entry)):
+            return False
+        panel = code_panel(page)
+        feeds = [node for node, role, attrs in reply_metadata_nodes(panel, reverse=True, prune_feeds=True)
+                 if message_feed(node, role, attrs)]
+        if len(feeds) != 1:
+            return False
+        running_user_snapshot(panel)      # a human message or a reply row is mounted in that list
+        return True
+    except Exception:
+        return False
 
 
 def conversation_context(process_id, uri, new_target=None):
@@ -198,6 +364,7 @@ def conversation_context(process_id, uri, new_target=None):
 
 def code_approval_pending(dock, entry):
     # Code renders permission/questions inline beside the composer, rather than in dialogs.
+    shell = composer_shell(entry)
     for child in dock:
         if child is None or not showing(child):
             continue
@@ -214,6 +381,21 @@ def code_approval_pending(dock, entry):
                     and any(name.startswith("Model: ") for name in names)
                     and all(n.getRoleName() == "push button" and n.name.startswith(
                         ("Environment: ", "Folder: ", "Model: ", "Permissions: ", "Usage: ")) for n in controls)):
+                continue
+            # The current layout's ordinary footer: where it runs, the folder and the model, and nothing else.
+            if (any(name.startswith("Runs on: ") for name in names)
+                    and any(name.startswith("Model: ") for name in names)
+                    and all(n.getRoleName() == "push button" and n.name.startswith(FOOTER_CONTROLS) for n in controls)):
+                continue
+        if shell is not None:
+            # The current layout's prompt body: its own buttons beside the prompt (add, talk or send, stop)
+            # and the remove buttons of attachments on its shelf. Anything else there is a request.
+            controls = [n for n in nodes if n.getRoleName() in {
+                "push button", "toggle button", "radio button", "check box", "entry"} and showing(n)]
+            ordinary = PROMPT_BODY_BUTTONS | CLOUD_SEND_LABELS | CLOUD_QUEUE_LABELS | set(STOP_BUTTONS)
+            shelved = {id(n) for shelf in nodes if "epitaxy-attachment-shelf" in node_classes(shelf) for n in walk(shelf)}
+            if controls and all(n.getRoleName() == "push button" and (
+                    n.name in ordinary or n.name.startswith("Remove ") and id(n) in shelved) for n in controls):
                 continue
         if any(n.getRoleName() in {"push button", "toggle button", "radio button", "check box", "entry"}
                and showing(n) for n in nodes):
@@ -818,7 +1000,8 @@ def project_selection_id(kind, *parts):
 def page_context(application, page, attrs):
     target = None
     if code_page(attrs) and urlsplit(attrs["URI"]).path in CODE_NEW_PATHS:
-        target = new_code_target(attrs, code_dock(composer(page, attrs)))
+        entry = composer(page, attrs)
+        target = new_code_target(attrs, code_dock(entry), entry)
     return conversation_context(application.get_process_id(), attrs["URI"], target)
 
 
@@ -1590,17 +1773,38 @@ def accessible_key(node):
     return value
 
 
-def turn_article_speaker(article):
-    """Classify native speaker metadata without traversing either speaker's body."""
+TURN_ARTICLE_NODES = 256
+TURN_CLASSIFY_LIMIT = 6000
+TURN_UNVERIFIED_REASON = "本轮有一条消息的归属尚未确认（可能是工具活动，或尚未载入完的新消息），请稍后刷新本轮回复。"
+TURN_PRESERVED_REASON = "本轮有一条消息的归属尚未确认，已保留它之前确认的本轮回复；确认后会继续补齐。"
+TURN_PROVISIONAL_REASON = "本轮有一条消息的归属尚未确认，只显示它之后的回复；确认后会补上之前的部分。"
+
+
+def turn_article_speaker(article, budget=None):
+    """Say whose message one native article is, without reading either speaker's body.
+
+    Returns (speaker, label_hash). The speaker is "user" for the human message that starts a turn,
+    "assistant" for an article that carries Claude's reply, "activity" for a Claude-side row with
+    nothing to read (a tool call, a command, progress), and None when the article cannot be
+    attributed. Only roles, attributes and the screen-reader speaker headings are inspected.
+
+    A turn that runs tools shows such activity articles between Claude's replies, and a prompt sent
+    with attachments carries them ahead of its text, so the whole structure of the article is
+    searched (bounded), not just its first few nodes.
+    """
     headings = []
-    remaining = [32]
+    remaining = [TURN_ARTICLE_NODES]
+    seen = {"status": False, "complete": True}
 
     def identify(node, depth):
         remaining[0] -= 1
-        if remaining[0] < 0 or depth > 5:
+        if budget is not None:
+            budget[0] -= 1
+        if remaining[0] < 0 or depth > 12 or budget is not None and budget[0] < 0:
+            seen["complete"] = False
             return None
         role, attrs = node.getRoleName(), node_attributes(node)
-        classes = attrs.get("class", "").split()
+        classes, tag = attrs.get("class", "").split(), attrs.get("tag", "")
         if "group/bubble" in classes or "bg-[var(--cds-bg-user-message)]" in classes:
             return "user"
         if "group/message-row" in classes:
@@ -1608,11 +1812,16 @@ def turn_article_speaker(article):
         if role == "heading" and "sr-only" in classes:
             headings.append(node)
             return None
-        if role in REPLY_BODY_ROLES or role in {"push button", "toggle button", "entry", "tool bar", "status bar"}:
+        if "group/status" in classes:
+            seen["status"] = True      # Code's tool and progress rows; their text is never read.
             return None
-        for index in range(min(node.childCount, 32)):
+        if ("sr-only" in classes or "epitaxy-question-card" in classes or role in REPLY_BODY_ROLES or role in {
+                "push button", "toggle button", "entry", "tool bar", "status bar", "menu", "menu item"}
+                or tag in {"p", "pre", "blockquote", "ul", "ol", "table", "button", "time"}):
+            return None
+        for index in range(node.childCount):
             found = identify(node.getChildAtIndex(index), depth + 1)
-            if found is not None:
+            if found is not None or not seen["complete"]:
                 return found
         return None
 
@@ -1623,28 +1832,82 @@ def turn_article_speaker(article):
             speaker = "user"
         elif any(label in {"Claude responded", "Claude said"} or label.startswith(("Claude responded:", "Claude said:")) for label in labels):
             speaker = "assistant"
+        elif any(label == "Claude" or label.startswith("Claude ") for label in labels):
+            # A heading that names Claude: Claude's side, so never the human boundary. Whatever reply
+            # text it holds is read; with none (a tool call, a command, "thinking") it is activity only.
+            try:
+                speaker = "assistant" if direct_reply_payload(article) else "activity"
+            except ReplyReadLimit:
+                speaker = "assistant"
+        elif seen["status"] and seen["complete"]:
+            # A tool or progress status in an article searched to the end without finding a human
+            # bubble or heading: a tool row. Its command and output are not Claude's reply.
+            speaker = "activity"
     label_hash = hashlib.sha256(json.dumps(labels, ensure_ascii=False).encode()).hexdigest()
     return speaker, label_hash
 
 
+def article_outline(article):
+    """The shape of an article that could not be attributed, for the status line: roles and layout
+    classes only, never a name or any text, so the row can be reported and recognised later."""
+    parts, remaining = [], [10]
+
+    def visit(node, depth):
+        remaining[0] -= 1
+        if remaining[0] < 0 or depth > 3:
+            return
+        role, attrs = node.getRoleName(), node_attributes(node)
+        marks = [value for value in attrs.get("class", "").split() if re.fullmatch(r"(?:group/[a-z-]{1,24}|epitaxy-[a-z-]{1,32}|sr-only)", value)]
+        parts.append(("›" * depth + " " if depth else "") + re.sub(r"[^a-z ]", "", str(role).lower())[:24] + "".join("." + mark for mark in marks[:2]))
+        if role in REPLY_BODY_ROLES or role in {"push button", "toggle button", "entry", "tool bar"}:
+            return
+        for index in range(min(node.childCount, 4)):
+            visit(node.getChildAtIndex(index), depth + 1)
+
+    try:
+        visit(article, 0)
+    except Exception:
+        return ""
+    return "　".join(parts)[:160]
+
+
+def unverified_reason(snapshot_or_article, base=TURN_UNVERIFIED_REASON):
+    outline = article_outline(snapshot_or_article) if snapshot_or_article is not None else ""
+    return base + ("（未识别的行结构：" + outline + "）" if outline else "")
+
+
 def current_turn_snapshot(page, context):
-    """Read reverse structural metadata only, stopping at the newest native human message."""
+    """Read reverse structural metadata only, stopping at the newest native human message.
+
+    An article that cannot be attributed may be an output card or a human message that is still
+    mounting, so nothing is ever read across it:
+    - with replies after the newest such article, those replies are the turn ("provisional"): whatever
+      the article is, they come after any possible boundary. The scan stops there, at that article.
+    - otherwise the scan goes on to the confirmed human boundary to identify the turn, and the result
+      lists the unattributed articles ("unverified") so the caller keeps to the rows before the first.
+    """
     feeds = [node for node, role, attrs in reply_metadata_nodes(page, reverse=True, prune_feeds=True)
              if message_feed(node, role, attrs)]
     if len(feeds) != 1:
         raise ReplyReadLimit("当前会话的消息列表尚未载入，请稍后刷新。")
     feed = feeds[0]
     feed_key = accessible_key(feed)
-    rows, anchor = [], None
+    rows, anchor, unverified, budget, provisional = [], None, [], [TURN_CLASSIFY_LIMIT], None
     for node, role, attrs in reply_metadata_nodes(feed, reverse=True, limit=TURN_METADATA_LIMIT, turn_boundaries=True):
         classes = attrs.get("class", "").split()
         is_user = "group/bubble" in classes or "bg-[var(--cds-bg-user-message)]" in classes
         direct_row = "group/message-row" in classes
         label_hash = ""
         if role == "article":
-            speaker, label_hash = turn_article_speaker(node)
+            speaker, label_hash = turn_article_speaker(node, budget)
             if speaker is None:
-                raise ReplyReadLimit("当前消息的归属尚未确认，请稍后刷新本轮回复。")
+                if rows and not unverified:
+                    anchor, provisional = [accessible_key(node), "unverified"], node
+                    break
+                unverified.append({"id": accessible_key(node), "newer": len(rows), "node": node})
+                continue
+            if speaker == "activity":
+                continue        # Tool or progress row: not a reply, and never a turn boundary.
             is_user = speaker == "user"
             direct_row = speaker == "assistant"
         if is_user:
@@ -1660,14 +1923,49 @@ def current_turn_snapshot(page, context):
         if len(rows) > TURN_MESSAGE_LIMIT:
             raise ReplyReadLimit("本轮回复较多，尚未完整确认消息顺序；请稍后刷新，不会跳过中间内容。")
     if anchor is None:
+        if unverified:
+            # Without a confirmed human boundary nothing ties these rows to one turn.
+            raise ReplyReadLimit(unverified_reason(unverified[0]["node"]))
         if rows:
             raise UnloadedTurnAnchor("较早的用户消息尚未载入。")
-        return {"turn_id": "", "feed_id": feed_key, "rows": []}
+        return {"turn_id": "", "feed_id": feed_key, "rows": [], "unverified": [], "provisional": None}
     turn_id = hashlib.sha256(json.dumps([context, feed_key, anchor], ensure_ascii=False).encode()).hexdigest()
     rows.reverse()
     if len({row["id"] for row in rows}) != len(rows):
         raise ReplyReadLimit("当前消息标记不唯一，请稍后刷新本轮回复。")
-    return {"turn_id": turn_id, "feed_id": feed_key, "rows": rows}
+    # Where each unattributed article sits: how many reply rows of this turn come before it.
+    unverified = [{"id": item["id"], "before": len(rows) - item["newer"], "node": item["node"]} for item in reversed(unverified)]
+    return {"turn_id": turn_id, "feed_id": feed_key, "rows": rows, "unverified": unverified, "provisional": provisional}
+
+
+def verified_rows(snapshot):
+    """The reply rows that can be read: all of them, or those before the first unattributed article."""
+    return snapshot["rows"][:snapshot["unverified"][0]["before"]] if snapshot["unverified"] else snapshot["rows"]
+
+
+def preserved_turn_reply(snapshot, saved, context, empty):
+    """The reply already verified for this same turn, when a row of the turn cannot be attributed now.
+
+    Nothing is read or added: the cached rows were confirmed for this session and this human boundary
+    earlier, and they must still stand in the feed in the same order. Rows after the unattributed one
+    are left out, because that row may be a new human message that starts another turn.
+    """
+    cached = saved.get("rows", []) if (saved.get("context") == context and saved.get("turn_id") == snapshot["turn_id"]) else []
+    ordered = [row["id"] for row in snapshot["rows"]]
+    for item in reversed(snapshot["unverified"]):
+        ordered.insert(item["before"], item["id"])
+    kept = {row["id"] for row in cached}
+    unattributed = {item["id"] for item in snapshot["unverified"]}
+    still_there = [key for key in ordered if key not in unattributed or key in kept]
+    body = "\n\n".join(row["text"] for row in cached if row["text"])
+    if not body or [row["id"] for row in cached] != still_there[:len(cached)]:
+        # Nothing verified to keep: say so, with the shape of the newest row that could not be attributed.
+        raise ReplyReadLimit(unverified_reason(snapshot["unverified"][-1]["node"]))
+    confirm_page_context(context)
+    count = sum(bool(row["text"]) for row in cached)
+    return {**empty, "text": body, "code_blocks": [block for row in cached for block in row["code_blocks"]],
+            "reply_count": count, "message_count": count, "turn_id": snapshot["turn_id"], "read_status": "ready",
+            "partial": True, "preserved": True, "read_reason": TURN_PRESERVED_REASON}
 
 
 def turn_cache_directory():
@@ -1762,11 +2060,16 @@ def current_turn_reply(page, context):
                 if saved.get("context") == context and saved.get("rows"):
                     raise ReplyReadLimit("本轮消息起点暂未载入，请在 Ubuntu 显示当前对话后刷新。")
                 return {**empty, "read_reason": "当前会话还没有本轮 Claude 回复。"}
-            rows = snapshot["rows"]
+            limited = bool(snapshot["unverified"])
+            rows = verified_rows(snapshot)
             cached = saved.get("rows", []) if (saved.get("context") == context
                      and saved.get("turn_id") == snapshot["turn_id"]) else []
             aligned = bool(cached and len(cached) <= len(rows)
                            and [row["id"] for row in cached] == [row["id"] for row in rows[:len(cached)]])
+            if limited and (not rows or cached and not aligned):
+                # Nothing readable before the unattributed article, or it now sits among rows verified
+                # earlier: keep what was verified for this turn, or say plainly that there is nothing.
+                return preserved_turn_reply(snapshot, saved, context, empty)
             if cached and not aligned:
                 raise ReplyReadLimit("本轮消息有折叠、重排或尚未载入的部分，未跳过中间内容；请在 Ubuntu 显示完整本轮对话后刷新。")
             reusable = bool(aligned
@@ -1785,13 +2088,22 @@ def current_turn_reply(page, context):
             # Persist only a verified ordered prefix when a large turn needs more than one poll.
             # The next poll refreshes this prefix's mutable tail, then continues immediately after it.
             ids = [row["id"] for row in rows[:len(captured)]]
-            later_ids = [row["id"] for row in after["rows"]]
+            after_rows = verified_rows(after)
+            later_ids = [row["id"] for row in after_rows]
             if after["turn_id"] != snapshot["turn_id"] or later_ids[:len(ids)] != ids:
                 raise ReplyReadLimit("本轮消息已变化，请刷新重新确认顺序。")
-            if any(old["signature"] != new["signature"] for old, new in zip(rows[:len(captured) - 1], after["rows"])):
+            if any(old["signature"] != new["signature"] for old, new in zip(rows[:len(captured) - 1], after_rows)):
                 raise ReplyReadLimit("本轮较早消息的结构正在变化，请刷新重新确认内容。")
             partial = (len(later_ids) != len(ids)
-                       or bool(ids and rows[len(ids) - 1]["signature"] != after["rows"][len(ids) - 1]["signature"]))
+                       or bool(ids and rows[len(ids) - 1]["signature"] != after_rows[len(ids) - 1]["signature"]))
+            # An unattributed article in the turn: what is shown is one side of it only, and says so.
+            notice, flags = "", {}
+            if limited or bool(after["unverified"]):
+                unknown = (after["unverified"] or snapshot["unverified"])[0]["node"]
+                notice, flags = unverified_reason(unknown, TURN_PRESERVED_REASON), {"preserved": True}
+            elif snapshot["provisional"] is not None:
+                notice, flags = unverified_reason(snapshot["provisional"], TURN_PROVISIONAL_REASON), {"provisional": True}
+            partial = partial or bool(flags)
             confirm_page_context(context)
             write_turn_cache(directory, cache_path, {"schema": 1, "context": context, "turn_id": snapshot["turn_id"],
                                                      "rows": captured, "updated_at": time.time()})
@@ -1799,8 +2111,8 @@ def current_turn_reply(page, context):
             blocks = [block for row in captured for block in row["code_blocks"]]
             count = sum(bool(row["text"]) for row in captured)
             return {**empty, "text": body, "code_blocks": blocks, "reply_count": count, "message_count": count,
-                    "turn_id": snapshot["turn_id"], "read_status": "ready" if body else "empty", "partial": partial,
-                    "read_reason": "已读取本轮连续回复，下一次继续补齐。" if partial else "" if body else "等待 Claude 输出本轮回复。"}
+                    "turn_id": snapshot["turn_id"], "read_status": "ready" if body else "empty", "partial": partial, **flags,
+                    "read_reason": notice or ("已读取本轮连续回复，下一次继续补齐。" if partial else "" if body else "等待 Claude 输出本轮回复。")}
     except UnloadedTurnAnchor:
         # Do not turn the mounted tail into a fabricated complete turn, or
         # mix it with the old cursor. Only return the one latest native reply.
@@ -1841,8 +2153,13 @@ def status():
     process_id = application.get_process_id()
     route = urlsplit(attrs["URI"]).path
     new_session = is_code and route in CODE_NEW_PATHS
-    new_target = new_code_target(attrs, controls) if new_session else None
-    setup_visible = new_session and any(name.startswith("Environment: ") for name in names)
+    new_target = new_code_target(attrs, controls, entry) if new_session else None
+    if is_code:
+        # In the current layout the model and run-location buttons are in the footer beside the composer.
+        footer = footer_selectors(entry, controls)
+        if footer is not None and footer["footer"] is not None:
+            names += [n.name for n in buttons(footer["footer"]) if showing(n) and n.name not in names]
+    setup_visible = new_session and any(name.startswith(("Environment: ", "Runs on: ")) for name in names)
     context = conversation_context(process_id, attrs["URI"], new_target)
     question = pending_question(page) if is_code else None
     draft = text(entry).strip()
@@ -1870,7 +2187,10 @@ def status():
     state = entry.getState()
     enabled = state.contains(atspi.STATE_ENABLED) and state.contains(atspi.STATE_EDITABLE)
     approval = is_code and code_approval_pending(controls, entry)
-    session_ready = not is_code or bool(CODE_LOCAL_SESSION.fullmatch(route)) or new_target is not None
+    local_session = is_code and bool(CODE_LOCAL_SESSION.fullmatch(route))
+    cloud_session = is_code and not local_session and not new_session and cloud_conversation(page, route, entry)
+    session_kind = "local" if local_session else "cloud" if cloud_session else "new" if new_session else None
+    session_ready = not is_code or local_session or cloud_session or new_target is not None
     locked = desktop_locked()
     window_error = ""
     try:
@@ -1886,20 +2206,24 @@ def status():
                         and not question and not dialogs and not approval and not locked)
     input_ready = common_ready and not busy
     send_input_ready = common_ready and (not busy or running_input)
-    reason = "可以接收指令" if input_ready and visible else (
+    # A Cloud conversation takes text only, and only while it is idle: no queueing, no running insert.
+    cloud_busy = cloud_session and busy and common_ready
+    reason = (CLOUD_READY_REASON if cloud_session else "可以接收指令") if input_ready and visible else (
         "Ubuntu 桌面已锁定，请先解锁" if locked else
         QUESTION_WAIT_REASON if question is not None else
-        "请在 Ubuntu 的 Code 新会话中选择 This computer 和项目目录" if not session_ready else
+        code_setup_reason(route, controls, entry) if not session_ready else
         "Claude Code 要求重新登录。请在 Ubuntu 点 Sign in again 完成验证。" if is_code and "Sign in again" in names else
         "Claude Code 正在等待你处理提问或权限请求" if approval else
+        CLOUD_BUSY_REASON if cloud_busy else
         "请查看客户端当前草稿、任务或弹窗" if not input_ready else window_error)
     send_ready = bool(send_input_ready and visible)
     send_reason = ("可以追加消息；当前任务会继续运行。" if send_ready and busy else
-                   "可以接收指令" if send_ready else
+                   (CLOUD_READY_REASON if cloud_session else "可以接收指令") if send_ready else
+                   CLOUD_BUSY_REASON if cloud_busy else
                    "当前客户端运行时追加消息入口尚未就绪，请到 Ubuntu 查看。" if busy and not running_input else reason)
     return {"context": context, "title": attrs.get("Title", "Claude"), "mode": mode, "draft": draft,
             "process_id": process_id, "new_session": new_session,
-            "setup_visible": setup_visible,
+            "setup_visible": setup_visible, "session_ready": bool(session_ready), "session_kind": session_kind,
             "workspace": new_target["workspace"] if new_target else None,
             "session_id": route if is_code and CODE_LOCAL_SESSION.fullmatch(route) else None,
             "attachments": attachments, "busy": busy, "dialogs": dialogs,
@@ -1911,8 +2235,10 @@ def status():
             "send_ready": send_ready, "send_input_ready": bool(send_input_ready), "send_reason": send_reason,
             "send_mode": "running_insert" if send_ready and busy else "idle" if send_ready else "unavailable",
             "running_input_capable": running_input,
-            "capabilities": {**native_attachment_capabilities(process_id, is_code, entry, controls, visible),
-                             "running_attachments": False},
+            "capabilities": ({"native_attachments": False, "attachment_reason": CLOUD_ATTACHMENT_REASON, "running_attachments": False}
+                             if cloud_session else
+                             {**native_attachment_capabilities(process_id, is_code, entry, controls, visible),
+                              "running_attachments": False}),
             "ready": input_ready and visible, "reason": reason,
             "model": next((n[7:] for n in names if n.startswith("Model: ")), "客户端当前设置")}
 
@@ -1926,7 +2252,12 @@ def check_ready(request):
     if request.get("context") and request["context"] != state["context"]:
         raise DesktopError("Ubuntu 已切换对话或重启客户端，已停止发送。请重新检查目标。")
     if not eligible(state):
-        raise DesktopError("Claude 客户端尚未就绪：" + state.get("send_reason" if for_send else "reason", "请保留或处理现有草稿/附件，关闭弹窗，或等待当前回复完成。"))
+        error = DesktopError("Claude 客户端尚未就绪：" + state.get("send_reason" if for_send else "reason", "请保留或处理现有草稿/附件，关闭弹窗，或等待当前回复完成。"))
+        if state.get("session_ready") is False and not state.get("locked"):
+            # Nothing is wrong with the message: the page has no session to receive it.
+            # Bridge can offer the project list or the remote desktop to fix that.
+            error.hint = "session_setup"
+        raise error
     try:
         target_window = input_window()
     except WindowUnavailable:
@@ -1945,7 +2276,7 @@ def check_ready(request):
             "busy": bool(state.get("busy")), "send_ready": True if for_send else bool(state.get("send_ready", state["ready"])),
             "send_reason": state.get("send_reason", state.get("reason", "")), "send_mode": state.get("send_mode", "idle"),
             "allow_running": bool(for_send and state.get("running_input_capable")),
-            **{key: state.get(key) for key in ("process_id", "new_session", "workspace", "session_id")}}
+            **{key: state.get(key) for key in ("process_id", "new_session", "workspace", "session_id", "session_kind")}}
 
 
 def code_submission_confirmed(initial, current, value):
@@ -2439,7 +2770,7 @@ def cleanup_attachment_draft(request):
             is_code = code_page(attrs)
             entry = composer(page, attrs)
             controls = code_dock(entry) if is_code else page
-            target = new_code_target(attrs, controls) if is_code and current.get("new_session") else None
+            target = new_code_target(attrs, controls, entry) if is_code and current.get("new_session") else None
             actual_context = conversation_context(current["process_id"], attrs["URI"], target)
             if actual_context != context or text(entry).strip() != draft:
                 raise DesktopError("移除附件前客户端会话或草稿已经变化，已停止清理。")
@@ -2480,6 +2811,11 @@ def prepare_message_submission(initial, current, record, value, paths):
     """Read-only pre-submit checks; no Send/Return has been attempted here."""
     allow_running = initial.get("allow_running") is True
     running_delivery = bool(initial.get("busy") or current.get("busy"))
+    cloud = initial.get("session_kind") == "cloud"
+    if cloud and (running_delivery or paths):
+        error = DesktopError(CLOUD_ATTACHMENT_REASON if paths else CLOUD_BUSY_REASON)
+        error.not_submitted = True
+        raise error
     if running_delivery and (not allow_running or paths):
         error = DesktopError("当前运行时仅支持文字追加，已保留客户端草稿；原任务会继续运行。")
         error.not_submitted = True
@@ -2488,10 +2824,13 @@ def prepare_message_submission(initial, current, record, value, paths):
     page, attrs = document()
     is_code = initial.get("mode") == "Code"
     root = code_dock(composer(page, attrs)) if is_code else page
-    labels = ({"Send", "Send message", "Send prompt", "Queue", "Queue message", "Queue prompt", "Add to queue"}
+    labels = (CLOUD_SEND_LABELS if cloud else
+              {"Send", "Send message", "Send prompt", "Queue", "Queue message", "Queue prompt", "Add to queue"}
               if is_code else {"Send message"})
     for _ in range(20 if running_delivery else 200):
         pump_events()
+        if cloud and any(n.name in CLOUD_QUEUE_LABELS and showing(n) for n in buttons(root)):
+            raise DesktopError("云端会话现在只提供排队发送；Bridge 不向云端会话排队，已保留客户端草稿。")
         candidates = [n for n in buttons(root) if n.name in labels and showing(n)]
         if len(candidates) > 1:
             raise DesktopError("检测到多个发送按钮，已保留客户端草稿。")
@@ -2513,6 +2852,25 @@ def prepare_message_submission(initial, current, record, value, paths):
             or send_button is not None and not showing(send_button)):
         raise DesktopError("提交前客户端内容已改变，已停止发送。")
     baseline = None
+    if cloud:
+        # The same target is confirmed once more, and the newest message is noted as the witness:
+        # the receipt is this text appearing after it, which a later status read can also check.
+        if running_delivery or send_button is None or current.get("session_kind") != "cloud":
+            raise DesktopError(CLOUD_BUSY_REASON if running_delivery else "云端会话的发送按钮或会话状态已变化，已保留客户端草稿。")
+        application = app()
+        current_page, current_attrs = document(application)
+        if page_context(application, current_page, current_attrs) != initial["context"]:
+            raise DesktopError("云端会话目标已经变化，已保留草稿。")
+        try:
+            baseline = running_user_snapshot(code_panel(current_page))
+        except DesktopError:
+            raise DesktopError("云端会话的消息列表尚未就绪，无法核对发送结果，已保留客户端草稿。") from None
+        confirm_page_context(initial["context"])
+        record["running_submission"] = {"schema": 2 if baseline.get("anchor_kind") == "tail_row" else 1,
+                                        "process_id": initial["process_id"], **baseline,
+                                        "expected_text_sha256": normalized_message_hash(value)}
+        record["delivery_mode"] = "cloud_text"
+        return send_button, False, baseline
     if running_delivery:
         if not allow_running or paths:
             raise DesktopError("当前运行时仅支持文字追加，已保留客户端草稿。")
@@ -2556,6 +2914,12 @@ def send(request):
         except DesktopError as exc:
             exc.not_submitted = True
             raise
+        cloud = initial.get("session_kind") == "cloud"
+        if cloud and (request.get("attachment_batch") or initial.get("busy")):
+            # Text only, to an idle conversation: nothing has been loaded or submitted.
+            error = DesktopError(CLOUD_ATTACHMENT_REASON if request.get("attachment_batch") else CLOUD_BUSY_REASON)
+            error.not_submitted = True
+            raise error
         if initial.get("busy") and request.get("attachment_batch"):
             error = DesktopError("Claude 正在运行时请先追加文字；附件请等当前任务完成后再载入。")
             error.not_submitted = True
@@ -2607,7 +2971,10 @@ def send(request):
                     xcommand("key", "Return")
             elif not send_button.queryAction().doAction(0):
                 raise DesktopError("客户端未接受发送操作，请查看 Ubuntu。")
-            deadline = time.monotonic() + (45 if initial.get("new_session") else 20)
+            # A Cloud send is confirmed like a running insert: by the new human message with this text
+            # after the witnessed boundary, never by an emptied composer alone.
+            witnessed = running_delivery or cloud
+            deadline = time.monotonic() + (45 if initial.get("new_session") else 30 if cloud else 20)
             created_context = None
             while time.monotonic() < deadline:
                 time.sleep(.2)
@@ -2622,11 +2989,11 @@ def send(request):
                         raise DesktopError("首条消息提交后又切换了会话，结果未确认，请查看 Ubuntu。")
                     created_context = current["context"]
                 confirmed = (running_submission_confirmed(initial, current, record["running_submission"]["expected_text_sha256"], baseline)
-                             if running_delivery else code_submission_confirmed(initial, current, value) if is_code else
+                             if witnessed else code_submission_confirmed(initial, current, value) if is_code else
                              not current["draft"] and not current["attachments"])
                 if confirmed:
                     record["state"] = "submitted"
-                    if running_delivery:
+                    if witnessed:
                         record["submission_evidence"] = confirmed
                     if initial.get("new_session"):
                         record.update(initial_context=initial["context"], context=current["context"],
