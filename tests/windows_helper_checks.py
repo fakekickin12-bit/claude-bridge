@@ -113,9 +113,14 @@ def main():
     if not shell:
         print("Windows helper checks skipped: PowerShell is not installed here.")
         return
-    parse = subprocess.run([shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-        "$e=$null;$t=$null;[void][System.Management.Automation.Language.Parser]::ParseFile('%s',[ref]$t,[ref]$e);$e.Count"
-        % str(ROOT / "windows_desktop.ps1").replace("'", "''")], capture_output=True, text=True, timeout=120)
+    # Parsed as it is installed on the host: with a byte-order mark, which is how Windows PowerShell knows the
+    # file is UTF-8. Read without one, its Chinese text is taken for the system code page and does not parse.
+    with tempfile.TemporaryDirectory(prefix="bridge-windows-parse-") as directory:
+        installed = Path(directory) / "windows_desktop.ps1"
+        installed.write_text((ROOT / "windows_desktop.ps1").read_text(encoding="utf-8"), encoding="utf-8-sig")
+        parse = subprocess.run([shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            "$e=$null;$t=$null;[void][System.Management.Automation.Language.Parser]::ParseFile('%s',[ref]$t,[ref]$e);$e.Count"
+            % str(installed).replace("'", "''")], capture_output=True, text=True, timeout=120)
     assert parse.stdout.strip() == "0", parse.stdout + parse.stderr
 
     with tempfile.TemporaryDirectory(prefix="bridge-windows-helper-") as directory:

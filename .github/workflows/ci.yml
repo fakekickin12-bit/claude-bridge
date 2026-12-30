@@ -26,6 +26,8 @@ jobs:
       - run: python scripts/audit_public.py --tracked
       - run: python -m pytest -q
       - name: Desktop settings and first run
+        # bash stops at the first failing script; the default Windows shell would report only the last one.
+        shell: bash
         run: |
           python tests/first_run_ui.py
           python tests/settings_models_ui.py
@@ -50,6 +52,7 @@ jobs:
       - name: Windows desktop helper under Windows PowerShell
         run: python tests/windows_helper_checks.py
       - name: Mobile UI
+        shell: bash
         run: |
           node tests/mobile_reply_ui.js
           node tests/mobile_updates_ui.js

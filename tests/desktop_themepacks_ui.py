@@ -85,7 +85,6 @@ def main():
         forbidden = AssertionError("No translation is involved")
         with patch("app.SSH", NoRemote), patch("app.Translator", side_effect=forbidden), \
              patch("app.CodexTranslator", side_effect=forbidden), patch("app.notify.play_chime", side_effect=play), \
-             patch("app.protect_key", side_effect=lambda key: "synthetic"), \
              patch("app.QMessageBox.warning", side_effect=lambda *args: warnings.append(args[2])):
             window = desktop.Window()
             for timer in (window.timer, window.delivery_timer, window.layout_timer, window.draft_timer):
